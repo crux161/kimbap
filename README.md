@@ -2,6 +2,8 @@
 
 Kimbap is a Linux/KVM appliance for booting KUMO. The first hardware target is the Intel NUC7i5DNHE. See the [engineering roadmap](ROADMAP.md) for hardware discovery, per-install kernel recipes, and A/B updates.
 
+The [handoff note](docs/HANDOFF.md) records the current state, NUC lab practice, and the next steps toward KUMO first light. Kimbap is released under the [MIT License](LICENSE).
+
 ## Phase 0 development build
 
 The build produces an amd64 kernel and static BusyBox initramfs. The Linux build container can run on either arm64 or amd64. The builder pins its Debian image and package snapshots. `make fetch` downloads and verifies both source archives against [the lockfile](build/sources.lock). The builder also installs hash-pinned upstream Rust 1.88.0 for crosvm. `make fetch-crosvm` runs in the builder with network access. It checks out the crosvm and Minijail commits in [the crosvm lockfile](build/crosvm.lock) and vendors the crates that crosvm's `Cargo.lock` pins. Build with the source cache mounted and the container network disabled.
