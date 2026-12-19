@@ -157,6 +157,8 @@ fi
 grep -qx 'CONFIG_FEATURE_WGET_LONG_OPTIONS=y' "$busybox/.config" ||
     fail "BusyBox must support wget --post-file for discovery uploads"
 build_busybox -j"$jobs" busybox
+x86_64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror -ffile-prefix-map="$root=/src/kimbap" \
+    -o "$work/kvm-probe" "$root/host/kvm-probe/kvm-probe.c"
 
 stage=$(mktemp -d "$work/stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -180,6 +182,7 @@ slink /sbin/modprobe /bin/busybox 0777 0 0
 file /init $root/host/initramfs/init 0755 0 0
 file /bin/busybox $busybox/busybox 0755 0 0
 file /bin/kimbap-discover $root/host/initramfs/discover 0755 0 0
+file /bin/kimbap-kvm-probe $work/kvm-probe 0755 0 0
 EOF
 python3 - "$stage" >> "$stage/initramfs.list" <<'PY'
 import sys

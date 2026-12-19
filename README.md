@@ -39,7 +39,7 @@ For the slim PXE test, build `make PROFILE=nuc7i5dnhe nuc-verify-efi` in a fresh
 
 ## Boot smoke
 
-The runner uses Python 3.11 or later and QEMU with the `pc-q35-9.2` machine type. On amd64 Linux, enable L0 KVM nesting and grant access to `/dev/kvm`. The KVM smoke expects both the init marker and an L1 `/dev/kvm` device. Use `make run` for the interactive serial console or `make smoke` for a single automated boot.
+The runner uses Python 3.11 or later and QEMU with the `pc-q35-9.2` machine type. On amd64 Linux, enable L0 KVM nesting and grant access to `/dev/kvm`. The KVM smoke expects the init marker, an L1 `/dev/kvm` device, and `KIMBAP_KVM_READY`. On every boot, `/init` runs the static KVM probe, which creates a VM and vCPU and runs a real-mode guest through a known port write and HLT. It timestamps each step against `CLOCK_BOOTTIME`. A missing or denied `/dev/kvm` prints one `KIMBAP_KVM_FAILED` line and boot continues. Discovery and NUC verification reports include the probe transcript. Use `make run` for the interactive serial console or `make smoke` for a single automated boot.
 
 ```sh
 python3 scripts/qemu/host.py smoke --attempts 3

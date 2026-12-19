@@ -44,7 +44,8 @@ def smoke(command, markers, timeout):
         sys.exit(f"QEMU did not exit within {timeout:g} seconds.")
     sys.stdout.buffer.write(result.stdout)
     sys.stdout.flush()
-    lines = set(result.stdout.splitlines())
+    # Markers may carry tab-separated timestamps.
+    lines = {line.split(b"\t", 1)[0].strip() for line in result.stdout.splitlines()}
     missing = markers - lines
     if result.returncode or missing:
         sys.exit(f"QEMU exit {result.returncode}. Missing serial markers: {sorted(missing)}")
@@ -95,6 +96,7 @@ def main():
     markers = {b"KIMBAP_INIT_READY"}
     if args.accel == "kvm":
         markers.add(b"KIMBAP_KVM_DEVICE_PRESENT")
+        markers.add(b"KIMBAP_KVM_READY")
     if args.ovmf_code:
         markers.add(b"KIMBAP_EFI_BOOT")
 
