@@ -89,12 +89,26 @@ done < /proc/modules
     while IFS= read -r line; do
         emit "firmware${tab}$line"
     done
+for phy in /sys/class/ieee80211/phy*; do
+    [ -d "$phy" ] || continue
+    emit "wifi-phy${tab}${phy##*/}"
+done
+for connector in /sys/class/drm/card*-*/status; do
+    [ -r "$connector" ] || continue
+    read -r status < "$connector" || continue
+    name=${connector%/status}
+    emit "drm-connector${tab}${name##*/}${tab}$status"
+done
+[ ! -c /dev/kvm ] || emit "kvm${tab}/dev/kvm"
 emit KIMBAP_DISCOVERY_END
 emit "Discovery capture saved to $capture"
 
-read -r cmdline < /proc/cmdline
-case " $cmdline " in
-    *" kimbap.upload=http://"*)
+upload_capture() {
+    case " $cmdline " in
+        *" kimbap.upload=http://"*) ;;
+        *) return 0 ;;
+    esac
+    if [ -z "$iface" ]; then
         upload=${cmdline#*kimbap.upload=}
         upload=${upload%% *}
         ip=${cmdline#*kimbap.client_ipv4=}
@@ -107,14 +121,89 @@ case " $cmdline " in
                 *) continue ;;
             esac
             iface=${nic##*/}
-            if "$bb" ifconfig "$iface" "$ip" netmask "$mask" up &&
-                "$bb" sleep 2 &&
-                "$bb" timeout 8 "$bb" wget -q -O /dev/null --post-file "$capture" "$upload"; then
-                emit "KIMBAP_DISCOVERY_UPLOAD_OK"
-            else
-                emit "KIMBAP_DISCOVERY_UPLOAD_FAILED"
-            fi
+            "$bb" ifconfig "$iface" "$ip" netmask "$mask" up || { iface=; return 1; }
+            "$bb" sleep 2
             break
         done
+    fi
+    [ -n "$iface" ] && "$bb" timeout 8 "$bb" wget -q -O /dev/null --post-file "$capture" "$upload"
+}
+
+usb_snapshot() {
+    for vendor_file in /sys/bus/usb/devices/*/idVendor; do
+        [ -r "$vendor_file" ] || continue
+        device=${vendor_file%/*}
+        port=${device##*/}
+        read -r vid < "$vendor_file" || continue
+        read -r pid < "$device/idProduct" || continue
+        for interface in /sys/bus/usb/devices/"$port":*; do
+            [ -d "$interface" ] || continue
+            driver=$("$bb" readlink "$interface/driver") || driver=-
+            nodes=
+            for node in "$interface"/host*/target*/*/block/* "$interface"/input/input*/event*; do
+                [ -e "$node" ] || continue
+                [ -b "/dev/${node##*/}" ] || [ -c "/dev/input/${node##*/}" ] || continue
+                nodes="${nodes:+$nodes,}${node##*/}"
+            done
+            for node in "$interface"/net/*; do
+                [ -d "$node" ] || continue
+                nodes="${nodes:+$nodes,}net:${node##*/}"
+            done
+            printf 'usb-state\t%s\t%s:%s\t%s\t%s\n' \
+                "${interface##*/}" "$vid" "$pid" "${driver##*/}" "${nodes:--}"
+        done
+    done
+}
+
+emit_usb_snapshot() {
+    read -r uptime _ < /proc/uptime
+    emit "KIMBAP_USB_SNAPSHOT${tab}$uptime"
+    if [ -n "$snapshot" ]; then
+        while IFS= read -r line; do emit "$line"; done <<EOF
+$snapshot
+EOF
+    fi
+    emit KIMBAP_USB_SNAPSHOT_END
+}
+
+watch_usb() {
+    # Keep a bounded observation period without mounting any USB storage.
+    read -r uptime _ < /proc/uptime
+    seconds=${uptime%.*}
+    deadline=$((seconds + 300))
+    previous=$snapshot
+    while "$bb" sleep 1; do
+        read -r uptime _ < /proc/uptime
+        [ "${uptime%.*}" -lt "$deadline" ] || break
+        snapshot=$(usb_snapshot)
+        [ "$snapshot" != "$previous" ] || continue
+        emit_usb_snapshot
+        previous=$snapshot
+        upload_capture || :
+    done
+}
+
+read -r cmdline < /proc/cmdline
+iface=
+case " $cmdline " in
+    *" kimbap.verify_usb=1 "*)
+        snapshot=$(usb_snapshot)
+        emit_usb_snapshot
+        emit KIMBAP_USB_WATCH_READY
+        ;;
+esac
+if upload_capture; then
+    case " $cmdline " in
+        *" kimbap.upload=http://"*) emit KIMBAP_DISCOVERY_UPLOAD_OK ;;
+    esac
+else
+    emit KIMBAP_DISCOVERY_UPLOAD_FAILED
+fi
+case " $cmdline " in
+    *" kimbap.verify_usb=1 "*)
+        case " $cmdline " in
+            *" kimbap.smoke=1 "*) ;;
+            *) watch_usb & ;;
+        esac
         ;;
 esac

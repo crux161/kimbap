@@ -15,7 +15,9 @@ if [ -d /sys/firmware/efi ]; then
 fi
 
 case " $cmdline " in
-    *" kimbap.discover=1 "*) /bin/kimbap-discover ;;
+    *" kimbap.discover=1 "*)
+        /bin/kimbap-discover || echo "KIMBAP_DISCOVERY_FAILED"
+        ;;
 esac
 
 case " $cmdline " in

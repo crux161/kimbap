@@ -35,8 +35,8 @@ case "${1:-}" in
         done < "$root/build/sources.lock"
         exit 0
         ;;
-    config|image|discovery-efi) action=$1 ;;
-    *) fail "Usage: $0 fetch|config|image|discovery-efi" ;;
+    config|image|discovery-efi|nuc-verify-efi) action=$1 ;;
+    *) fail "Usage: $0 fetch|config|image|discovery-efi|nuc-verify-efi" ;;
 esac
 
 [ "$(uname -s)" = Linux ] || fail "Run $action in the Linux builder (see README.md)."
@@ -49,7 +49,13 @@ case "$profile" in
 esac
 [ "$action" != discovery-efi ] || [ "$profile" = genkernel ] ||
     fail "The discovery EFI executable requires PROFILE=genkernel."
+[ "$action" != nuc-verify-efi ] || [ "$profile" = nuc7i5dnhe ] ||
+    fail "The NUC verification EFI executable requires PROFILE=nuc7i5dnhe."
 hardware=$(realpath -e "$hardware")
+set -- "$base" "$hardware"
+if [ "$action" = nuc-verify-efi ]; then
+    set -- "$@" "$root/host/kernel/configs/nuc-verify.config"
+fi
 mkdir -p "$out" "$cache"
 out=$(realpath "$out")
 cache=$(realpath "$cache")
@@ -72,8 +78,7 @@ flock -x 9
 recipe=$(
     {
         sha256sum < "$root/build/sources.lock"
-        sha256sum < "$base"
-        sha256sum < "$hardware"
+        for fragment do sha256sum < "$fragment"; done
         clang-19 --version
         ld.lld-19 --version
     } | sha256sum | cut -d ' ' -f 1
@@ -120,7 +125,7 @@ kbuild() {
 
 (
     cd "$work"
-    KCONFIG_CONFIG="$object/requested.config" "$source/scripts/kconfig/merge_config.sh" -m -s "$base" "$hardware"
+    KCONFIG_CONFIG="$object/requested.config" "$source/scripts/kconfig/merge_config.sh" -m -s "$@"
 )
 kbuild KCONFIG_ALLCONFIG="$object/requested.config" allnoconfig
 kbuild olddefconfig
@@ -136,7 +141,8 @@ build_busybox() {
 }
 build_busybox allnoconfig
 "$source/scripts/config" --file "$busybox/.config" \
-    --enable STATIC --enable ASH --enable ASH_ECHO --enable ASH_PRINTF --enable ASH_TEST --enable SH_IS_ASH \
+    --enable STATIC --enable ASH --enable ASH_ECHO --enable ASH_PRINTF --enable ASH_TEST \
+    --enable SH_IS_ASH --enable FEATURE_SH_MATH \
     --enable MOUNT --enable POWEROFF \
     --enable REBOOT --enable CAT --enable LS --enable DMESG --enable MODPROBE --enable LSMOD \
     --enable INSMOD --enable RMMOD --enable FEATURE_MODUTILS_ALIAS --enable FEATURE_MODUTILS_SYMBOLS \
@@ -157,6 +163,9 @@ trap 'rm -rf "$stage"' EXIT
 kbuild INSTALL_MOD_PATH="$stage" INSTALL_MOD_STRIP=1 modules_install
 kernel_release=$(kbuild -s kernelrelease)
 rm -f "$stage/lib/modules/$kernel_release/build" "$stage/lib/modules/$kernel_release/source"
+if [ "$profile" = nuc7i5dnhe ]; then
+    python3 "$root/build/nuc-firmware.py" "$cache/nuc-firmware" stage "$stage"
+fi
 
 cat > "$stage/initramfs.list" <<EOF
 dir /bin 0755 0 0
@@ -166,6 +175,8 @@ dir /proc 0555 0 0
 dir /sys 0555 0 0
 dir /run 0755 0 0
 dir /mnt 0755 0 0
+dir /sbin 0755 0 0
+slink /sbin/modprobe /bin/busybox 0777 0 0
 file /init $root/host/initramfs/init 0755 0 0
 file /bin/busybox $busybox/busybox 0755 0 0
 file /bin/kimbap-discover $root/host/initramfs/discover 0755 0 0
@@ -175,15 +186,17 @@ import sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
-library = root / "lib"
-for path in [library, *sorted(library.rglob("*"))]:
-    target = "/" + str(path.relative_to(root))
-    if path.is_dir():
-        print(f"dir {target} 0755 0 0")
-    elif path.is_file():
-        print(f"file {target} {path} 0644 0 0")
-    else:
-        sys.exit(f"Unexpected module tree entry: {path}")
+for directory in (root / "lib", root / "usr"):
+    if not directory.exists():
+        continue
+    for path in [directory, *sorted(directory.rglob("*"))]:
+        target = "/" + str(path.relative_to(root))
+        if path.is_dir():
+            print(f"dir {target} 0755 0 0")
+        elif path.is_file():
+            print(f"file {target} {path} 0644 0 0")
+        else:
+            sys.exit(f"Unexpected initramfs tree entry: {path}")
 PY
 "$object/usr/gen_init_cpio" -t "$SOURCE_DATE_EPOCH" "$stage/initramfs.list" > "$stage/init.cpio"
 install -m 0644 "$object/arch/x86/boot/bzImage" "$stage/bzImage"
@@ -198,11 +211,16 @@ for artifact in bzImage init.cpio vmlinux kernel.config SHA256SUMS; do
     mv "$stage/$artifact" "$artifacts/$artifact"
 done
 
-if [ "$action" = discovery-efi ]; then
+if [ "$action" = discovery-efi ] || [ "$action" = nuc-verify-efi ]; then
     object="$work/linux-efi-obj"
     mkdir -p "$object"
     cp "$artifacts/kernel.config" "$object/.config"
     discovery_cmdline='kimbap.discover=1 firmware_class.dyndbg=+p'
+    efi=discovery.efi
+    if [ "$action" = nuc-verify-efi ]; then
+        discovery_cmdline="$discovery_cmdline kimbap.verify_usb=1"
+        efi=nuc-verify.efi
+    fi
     if [ -n "${DISCOVERY_UPLOAD_URL:-}" ]; then
         upload_args=$(python3 - "$DISCOVERY_UPLOAD_URL" "${DISCOVERY_CLIENT_IPV4:-}" "${DISCOVERY_NETMASK:-}" <<'PY'
 import ipaddress
@@ -231,8 +249,8 @@ PY
         --set-str CMDLINE "$discovery_cmdline"
     kbuild olddefconfig
     kbuild -j"$jobs" bzImage
-    install -m 0644 "$object/arch/x86/boot/bzImage" "$stage/discovery.efi"
-    (cd "$stage" && sha256sum discovery.efi > discovery.efi.sha256)
-    mv "$stage/discovery.efi" "$stage/discovery.efi.sha256" "$artifacts/"
+    install -m 0644 "$object/arch/x86/boot/bzImage" "$stage/$efi"
+    (cd "$stage" && sha256sum "$efi" > "$efi.sha256")
+    mv "$stage/$efi" "$stage/$efi.sha256" "$artifacts/"
 fi
 printf 'Artifacts: %s\n' "$artifacts"

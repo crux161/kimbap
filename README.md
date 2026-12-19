@@ -17,6 +17,8 @@ The broad genkernel is the default. Use `make PROFILE=nuc7i5dnhe config` in the 
 
 Each profile emits `bzImage`, `init.cpio`, `vmlinux`, `kernel.config`, and `SHA256SUMS` under `out/<profile>/`. The Phase 0 archive stages kernel-matched modules and provides a serial shell. The checked-in NUC fragment comes from a physical NUC7i5DNHE PXE capture with genkernel 6.18.69. Run discovery again when installing on a different unit or changing the hardware. Install pruning, signed UKI generation, and slot promotion are later milestones.
 
+Run `make fetch-nuc-firmware` before building a NUC image. The slim profile stages the checksum-pinned Intel 8265 API 36 microcode, Kaby Lake DMC firmware, and signed wireless regulatory database with their license files. [NUC firmware sources and hashes](build/nuc-firmware.lock)
+
 ## NUC7i5DNHE first-boot discovery
 
 In the offline Linux builder, run `make discovery-efi` with the genkernel profile. Use a fresh `OUT` if an earlier recipe already occupies the build tree. Copy the resulting `out/genkernel/discovery.efi` to `EFI/BOOT/BOOTX64.EFI` on a temporary FAT32 UEFI boot drive. The Phase 0 executable is unsigned and needs a firmware boot mode that accepts unsigned EFI applications. Use the NUC's one-time firmware boot menu to select the drive. The discovery initramfs probes hardware and writes the report in RAM at `/run/kimbap-discovery.log`. It leaves internal disks unmounted.
@@ -32,6 +34,8 @@ python3 scripts/discovery/recipe.py out/nuc-discovery.log \
 The generator requires a complete Linux capture for the NUC and the matching genkernel initramfs. It resolves device aliases using that image's module catalog, retains SATA/NVMe and SOL for recovery, and reports firmware loads and failures in `inventory.json`. USB HID, storage, and CDC-ECM stay in the shared base even if their devices were absent during discovery. Review the report, including devices with no catalog matches. Resolve the resulting `machine-hardware.config` with `make PROFILE=nuc7i5dnhe MACHINE_CONFIG=/workspace/out/discovery/machine-hardware.config OUT=/workspace/out/nuc-discovered config` in the offline Linux builder.
 
 For an optional wired capture, build `discovery-efi` with `DISCOVERY_UPLOAD_URL`, `DISCOVERY_CLIENT_IPV4`, and `DISCOVERY_NETMASK` in the builder environment. Use the NUC's reserved address and a receiver on the same subnet. The EFI image POSTs the capture to that URL through the onboard `e1000e` interface after inventory collection.
+
+For the slim PXE test, build `make PROFILE=nuc7i5dnhe nuc-verify-efi` in a fresh `OUT` and stage `out/nuc7i5dnhe/nuc-verify.efi` through the target's UEFI PXE boot service. This build merges the generated recipe and shared base with a verification fragment for firmware logging and the local display console. With the same optional wired upload settings, it sends an initial report and updates when USB devices or their input, block, or network endpoints change during the five-minute watch. Start with the test device unplugged, then insert and remove it after `KIMBAP_USB_WATCH_READY`. Storage enumeration uses sysfs and devtmpfs.
 
 ## Boot smoke
 

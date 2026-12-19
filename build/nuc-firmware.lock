@@ -1,0 +1,8 @@
+# SHA-256 of the decoded file, path inside the initramfs, upstream URL
+1336afcd028ed094d1fe33893c84c273bb5711be52970040344a75a12f276d56  lib/firmware/iwlwifi-8265-36.ucode  https://gitlab.com/kernel-firmware/linux-firmware/-/raw/8ac1360fee2a2144c9ece5a629fc868562ac5985/intel/iwlwifi/iwlwifi-8265-36.ucode
+2cde41c3e5ad181423bcc3e98ff9c49f743c88f18646af4d0b3c3a9664b831a1  lib/firmware/i915/kbl_dmc_ver1_04.bin  https://gitlab.com/kernel-firmware/linux-firmware/-/raw/8ac1360fee2a2144c9ece5a629fc868562ac5985/i915/kbl_dmc_ver1_04.bin
+7e236caecd939c8ec98be4870bf30422f28ffef2565a38aaaa2d9ddabd0c2641  lib/firmware/regulatory.db  https://kernel.googlesource.com/pub/scm/linux/kernel/git/wens/wireless-regdb/+/389b9b702cf9018e9a9078ccc4fa8eaae2e054e3/regulatory.db?format=TEXT
+50332f0db09b8bcc719235ec4985c27377f2cc2f42abb7b5dcf951866c5a888a  lib/firmware/regulatory.db.p7s  https://kernel.googlesource.com/pub/scm/linux/kernel/git/wens/wireless-regdb/+/389b9b702cf9018e9a9078ccc4fa8eaae2e054e3/regulatory.db.p7s?format=TEXT
+16d5040c7cf851fc693b7542e20870935b99802533ea1bfd231c377a2305e5c5  usr/share/licenses/linux-firmware/LICENCE.iwlwifi-firmware  https://gitlab.com/kernel-firmware/linux-firmware/-/raw/8ac1360fee2a2144c9ece5a629fc868562ac5985/LICENSES/LICENCE.iwlwifi-firmware
+8542aeabf2761935122d693561e16766ce1bcc2b0d003204f9040b7d6d929f2e  usr/share/licenses/linux-firmware/LICENSE.i915  https://gitlab.com/kernel-firmware/linux-firmware/-/raw/8ac1360fee2a2144c9ece5a629fc868562ac5985/LICENSES/LICENSE.i915
+678b0df753c86198fc496d1f1033429bbd57f101472132ee7eaaf9f5e0a7fae1  usr/share/licenses/wireless-regdb/LICENSE  https://kernel.googlesource.com/pub/scm/linux/kernel/git/wens/wireless-regdb/+/389b9b702cf9018e9a9078ccc4fa8eaae2e054e3/LICENSE?format=TEXT
