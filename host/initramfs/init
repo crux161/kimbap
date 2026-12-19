@@ -1,0 +1,24 @@
+#!/bin/busybox sh
+set -eu
+
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+read -r cmdline < /proc/cmdline
+
+echo "KIMBAP_INIT_READY"
+if [ -c /dev/kvm ]; then
+    echo "KIMBAP_KVM_DEVICE_PRESENT"
+fi
+if [ -d /sys/firmware/efi ]; then
+    echo "KIMBAP_EFI_BOOT"
+fi
+
+case " $cmdline " in
+    *" kimbap.smoke=1 "*)
+        exec /bin/busybox poweroff -f
+        ;;
+esac
+
+echo "Kimbap Phase 0 serial console. Run /bin/busybox poweroff -f to exit."
+exec /bin/busybox sh
