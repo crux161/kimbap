@@ -47,3 +47,25 @@ python3 scripts/qemu/host.py smoke --attempts 3
 ```
 
 For a functional smoke on an arm64 host, pass `--accel tcg`. For the EFI-stub smoke, pass both `--ovmf-code PATH` and `--ovmf-vars PATH` from the same QEMU-compatible OVMF build. The runner copies the variables template for every attempt and checks the EFI marker. It prints input hashes and commands for the test record.
+
+## Phase 1 timing
+
+`scripts/timing/phase1.py` collects the Phase 1 timing markers into raw files and reduces them to `timings.csv`, `summary.json`, and a gate verdict. A run passes when its sandboxed crosvm launch reaches `KIMBAP_CROSVM_READY`. The gate needs 10 of 10 passing runs and a `KIMBAP_KVM_READY` p95 of at most 750 ms. `CLOCK_BOOTTIME` starts during early kernel setup, so the metric excludes firmware and kernel decompression. The CSV keeps the kernel interval (to `KIMBAP_INIT_READY`) separate from the PID 1 interval (to `KIMBAP_KVM_READY`).
+
+On the amd64 Linux KVM runner, the nested lane repeats the direct-kernel smoke boot:
+
+```sh
+python3 scripts/timing/phase1.py qemu --images out/nuc7i5dnhe --runs 10 --out out/timing-qemu
+```
+
+On the NUC, the hardware lane uses Intel AMT. Warm resets from Linux hang this NUC, and its firmware ignores the netboot priority without F10. For each run, AMT forces a one-time PXE boot and power-cycles the host. Build `nuc-verify-efi` with the upload settings, using a fresh token and an upload URL of the form `http://<receiver-ip>:<port>/report/<token>`. Then run the harness from an interactive terminal. It prompts for the AMT admin password, which is the MEBx password on a locally provisioned NUC. `KIMBAP_AMT_PASSWORD` supplies it for unattended use. Run `amt-check` once to test AMT access on its own.
+
+```sh
+python3 scripts/timing/phase1.py nuc --amt-host <NUC-AMT-address> \
+  --image out/nuc7i5dnhe/nuc-verify.efi --token-file <token-file> --listen <receiver-ip>:<port> \
+  --pxehost <pxehost-kumo> --runs 10 --out out/timing-nuc
+python3 scripts/timing/phase1.py summarize out/timing-nuc/runs --out out/timing-nuc
+```
+
+The harness serves the image itself and keeps the first report from each boot. It stops the PXE server after the last run or after a boot that does not report.
+
