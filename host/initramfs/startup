@@ -1,0 +1,75 @@
+#!/bin/busybox sh
+# Startup stage run by kimbap-init (PID 1), which reaps children and opens
+# the console shell once this script exits.
+set -eu
+
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t tmpfs -o mode=0755 tmpfs /run
+read -r cmdline < /proc/cmdline
+tab=$(printf '\t')
+cr=$(printf '\r')
+timings=/run/kimbap-phase1.log
+
+# Boot the L2 guest under crosvm and record launch, guest serial and exit on
+# the CLOCK_BOOTTIME scale the KVM probe uses. The guest requests a reset after
+# KIMBAP_L2_READY. The pinned crosvm logs "vcpu requested reset" and exits 0 on
+# the NUC; its source maps a reset to 32, so either clean status is accepted.
+launch_crosvm() {
+    label=$1
+    shift
+    /bin/kimbap-stamp KIMBAP_CROSVM_LAUNCH "$label"
+    {
+        status=0
+        /bin/busybox timeout 15 /bin/crosvm run --cpus 1 --mem 64 \
+            --serial type=stdout,hardware=serial,num=1 "$@" /lib/kimbap/l2-guest.elf \
+            2> "/run/crosvm-$label.err" || status=$?
+        echo "$status" > "/run/crosvm-$label.status"
+    } | while IFS= read -r line; do
+        /bin/kimbap-stamp KIMBAP_L2_SERIAL "$label" "${line%"$cr"}"
+    done
+    read -r status < "/run/crosvm-$label.status"
+    /bin/kimbap-stamp KIMBAP_CROSVM_EXIT "$label" "$status"
+    if { [ "$status" = 0 ] || [ "$status" = 32 ]; } &&
+        /bin/busybox grep -q "^KIMBAP_L2_SERIAL$tab.*$tab$label${tab}KIMBAP_L2_READY\$" "$timings"; then
+        /bin/kimbap-stamp KIMBAP_CROSVM_READY "$label"
+        return 0
+    fi
+    count=0
+    while IFS= read -r line && [ "$count" -lt 40 ]; do
+        printf 'KIMBAP_CROSVM_STDERR\t%s\t%s\n' "$label" "$line"
+        count=$((count + 1))
+    done < "/run/crosvm-$label.err"
+    printf 'KIMBAP_CROSVM_FAILED\t-\t%s\t%s\n' "$label" "$status"
+    return 1
+}
+
+phase1() {
+    /bin/kimbap-stamp KIMBAP_INIT_READY
+    if [ -c /dev/kvm ]; then
+        echo "KIMBAP_KVM_DEVICE_PRESENT"
+    fi
+    # A missing or denied /dev/kvm prints KIMBAP_KVM_FAILED and boot continues.
+    /bin/kimbap-kvm-probe 2>&1 || return 0
+    # On failure, one unsandboxed run separates jail setup from KVM problems.
+    launch_crosvm sandboxed || launch_crosvm unsandboxed --disable-sandbox || :
+}
+
+phase1 > "$timings" 2>&1 || :
+/bin/busybox cat "$timings"
+if [ -d /sys/firmware/efi ]; then
+    echo "KIMBAP_EFI_BOOT"
+fi
+
+case " $cmdline " in
+    *" kimbap.discover=1 "*)
+        /bin/kimbap-discover || echo "KIMBAP_DISCOVERY_FAILED"
+        ;;
+esac
+
+case " $cmdline " in
+    *" kimbap.smoke=1 "*)
+        exec /bin/busybox poweroff -f
+        ;;
+esac

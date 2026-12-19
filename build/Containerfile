@@ -1,15 +1,48 @@
 FROM docker.io/library/debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747
 
+ARG TARGETARCH
 RUN rm -f /etc/apt/sources.list.d/debian.sources \
     && printf '%s\n' \
         'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261219T150000Z/ trixie main' \
         'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261219T150000Z/ trixie-updates main' \
         'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261219T150000Z/ trixie-security main' \
         > /etc/apt/sources.list \
+    && dpkg --add-architecture amd64 \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
-        bc binutils-x86-64-linux-gnu bison bzip2 ccache clang-19 flex gcc-x86-64-linux-gnu \
-        kmod lbzip2 libc6-dev-amd64-cross libelf-dev libssl-dev lld-19 llvm-19 make pkg-config python3 xz-utils \
+        bc binutils-x86-64-linux-gnu bison bzip2 ca-certificates ccache clang-19 curl flex gcc-x86-64-linux-gnu \
+        git kmod lbzip2 libc6-dev-amd64-cross libcap-dev:amd64 libclang-19-dev libelf-dev libssl-dev lld-19 llvm-19 \
+        make pkg-config python3 xz-utils \
     && rm -rf /var/lib/apt/lists/*
+
+# Pinned upstream Rust for crosvm (its rust-toolchain asks for 1.88.0). Debian trixie ships an older rustc.
+# The amd64 standard library is always installed so arm64 builders can cross-compile the x86_64 host.
+ENV RUSTUP_DIST=https://static.rust-lang.org/dist PATH=/opt/rust/bin:$PATH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+        arm64) build=aarch64-unknown-linux-gnu; \
+            set -- b841d40bb98b2718c6452ec8421a4a8df584fce8d41875bcd9b1af83f52f7d96 rustc \
+                   5aa43865f2002914ce4fca8916b4403bfca62f17e779ad368f6a17553296a58b cargo \
+                   e9ac4ff3c87247a2195fcceddbf1bdeee5c4fd337f014d8f4c4e3ac99002021f rust-std ;; \
+        amd64) build=x86_64-unknown-linux-gnu; \
+            set -- b049fd57fce274d10013e2cf0e05f215f68f6580865abc52178f66ae9bf43fd8 rustc \
+                   856962610ee821648cee32e3d6abac667af7bb7ea6ec6f3d184cc31e66044f6b cargo ;; \
+        *) echo "Unsupported builder architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    set -- "$@" 36d7eacf46bd5199cb433e49a9ed9c9b380d82f8a0ebc05e89b43b51c070c955 rust-std-x86_64; \
+    mkdir /tmp/rust; cd /tmp/rust; \
+    while [ $# -gt 0 ]; do \
+        digest=$1 component=$2; shift 2; \
+        case "$component" in \
+            rust-std-x86_64) archive=rust-std-1.88.0-x86_64-unknown-linux-gnu ;; \
+            *) archive=$component-1.88.0-$build ;; \
+        esac; \
+        curl --fail --location --silent --show-error "$RUSTUP_DIST/$archive.tar.xz" --output "$archive.tar.xz"; \
+        echo "$digest  $archive.tar.xz" | sha256sum -c -; \
+        tar -xf "$archive.tar.xz"; \
+        "./$archive/install.sh" --prefix=/opt/rust --disable-ldconfig > /dev/null; \
+    done; \
+    cd /; rm -rf /tmp/rust; \
+    rustc --version; cargo --version
 
 WORKDIR /workspace

@@ -97,6 +97,7 @@ def main():
     if args.accel == "kvm":
         markers.add(b"KIMBAP_KVM_DEVICE_PRESENT")
         markers.add(b"KIMBAP_KVM_READY")
+        markers.add(b"KIMBAP_CROSVM_READY")
     if args.ovmf_code:
         markers.add(b"KIMBAP_EFI_BOOT")
 

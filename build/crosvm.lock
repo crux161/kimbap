@@ -1,0 +1,4 @@
+# crosvm and its Minijail submodule, pinned by git commit. Cargo.lock at this
+# commit pins every vendored crate by checksum; the build runs with --offline --locked.
+crosvm https://chromium.googlesource.com/crosvm/crosvm c3078afcdee84145688de0416cc82095d10b0765
+minijail third_party/minijail 7845d89927a82dbdcdee6276837cd0978f69ba19

@@ -17,7 +17,52 @@ verify_archive() {
     [ "${actual_digest%% *}" = "$1" ]
 }
 
+read_crosvm_lock() {
+    while read -r name location commit; do
+        case "$name" in
+            crosvm) crosvm_url=$location crosvm_commit=$commit ;;
+            minijail) minijail_path=$location minijail_commit=$commit ;;
+        esac
+    done < "$root/build/crosvm.lock"
+    [ -n "${crosvm_commit:-}" ] && [ -n "${minijail_commit:-}" ] || fail "Incomplete build/crosvm.lock"
+}
+
+# The git commit pins the crosvm tree and its Minijail gitlink. Cargo.lock at
+# that commit pins every vendored crate, and cargo verifies them when building.
+verify_crosvm() {
+    [ "$(git -C "$1" rev-parse HEAD)" = "$crosvm_commit" ] || fail "crosvm source in $1 is not $crosvm_commit"
+    [ "$(git -C "$1" ls-tree HEAD "$minijail_path" | cut -f 1 | cut -d ' ' -f 3)" = "$minijail_commit" ] ||
+        fail "crosvm $crosvm_commit does not pin Minijail $minijail_commit"
+    [ "$(git -C "$1/$minijail_path" rev-parse HEAD)" = "$minijail_commit" ] || fail "Minijail source is not $minijail_commit"
+    [ -z "$(git -C "$1" status --porcelain --untracked-files=all)" ] || fail "crosvm source in $1 has local changes"
+}
+
 case "${1:-}" in
+    fetch-crosvm)
+        command -v cargo > /dev/null && command -v git > /dev/null ||
+            fail "Run fetch-crosvm in the builder container with network access (see README.md)."
+        read_crosvm_lock
+        dest="$cache/crosvm-$crosvm_commit"
+        if [ -d "$dest" ]; then
+            verify_crosvm "$dest/src"
+            exit 0
+        fi
+        mkdir -p "$cache"
+        temporary=$(mktemp -d "$cache/crosvm.XXXXXX")
+        trap 'rm -rf "$temporary"' EXIT
+        export HOME="$temporary" CARGO_HOME="$temporary/cargo-home"
+        git init -q "$temporary/src"
+        git -C "$temporary/src" fetch -q --depth 1 "$crosvm_url" "$crosvm_commit"
+        git -C "$temporary/src" -c advice.detachedHead=false checkout -q FETCH_HEAD
+        git -C "$temporary/src" submodule update -q --init --depth 1 -- "$minijail_path"
+        verify_crosvm "$temporary/src"
+        cargo vendor --quiet --locked --versioned-dirs --manifest-path "$temporary/src/Cargo.toml" \
+            "$temporary/vendor" > /dev/null
+        rm -rf "$temporary/cargo-home" "$temporary/.gitconfig"
+        mv "$temporary" "$dest"
+        trap - EXIT
+        exit 0
+        ;;
     fetch)
         mkdir -p "$cache"
         while read -r digest archive url; do
@@ -36,7 +81,7 @@ case "${1:-}" in
         exit 0
         ;;
     config|image|discovery-efi|nuc-verify-efi) action=$1 ;;
-    *) fail "Usage: $0 fetch|config|image|discovery-efi|nuc-verify-efi" ;;
+    *) fail "Usage: $0 fetch|fetch-crosvm|config|image|discovery-efi|nuc-verify-efi" ;;
 esac
 
 [ "$(uname -s)" = Linux ] || fail "Run $action in the Linux builder (see README.md)."
@@ -144,7 +189,7 @@ build_busybox allnoconfig
     --enable STATIC --enable ASH --enable ASH_ECHO --enable ASH_PRINTF --enable ASH_TEST \
     --enable SH_IS_ASH --enable FEATURE_SH_MATH \
     --enable MOUNT --enable POWEROFF \
-    --enable REBOOT --enable CAT --enable LS --enable DMESG --enable MODPROBE --enable LSMOD \
+    --enable REBOOT --enable KILL --enable CAT --enable LS --enable DMESG --enable MODPROBE --enable LSMOD \
     --enable INSMOD --enable RMMOD --enable FEATURE_MODUTILS_ALIAS --enable FEATURE_MODUTILS_SYMBOLS \
     --enable CP --enable GREP --enable READLINK --enable FEATURE_READLINK_FOLLOW \
     --enable SLEEP --enable STTY --enable SYNC --enable TIMEOUT --enable UMOUNT --enable UNAME \
@@ -157,8 +202,40 @@ fi
 grep -qx 'CONFIG_FEATURE_WGET_LONG_OPTIONS=y' "$busybox/.config" ||
     fail "BusyBox must support wget --post-file for discovery uploads"
 build_busybox -j"$jobs" busybox
-x86_64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror -ffile-prefix-map="$root=/src/kimbap" \
-    -o "$work/kvm-probe" "$root/host/kvm-probe/kvm-probe.c"
+for tool in kvm-probe/kvm-probe tools/kimbap-stamp tools/kimbap-init; do
+    x86_64-linux-gnu-gcc -static -s -O2 -Wall -Wextra -Werror -ffile-prefix-map="$root=/src/kimbap" \
+        -o "$work/${tool#*/}" "$root/host/$tool.c"
+done
+# crosvm loads ELF segments at or above 2 MiB (KERNEL_START_OFFSET), headers included.
+x86_64-linux-gnu-gcc -nostdlib -static -no-pie -Wl,-Ttext-segment=0x200000 -Wl,-z,noseparate-code \
+    -Wl,--build-id=none -Wl,-z,noexecstack -o "$work/l2-guest.elf" "$root/host/l2-guest/guest.S"
+x86_64-linux-gnu-readelf -lW "$work/l2-guest.elf" | python3 -c '
+import sys
+loads = [int(f[3], 16) for f in (line.split() for line in sys.stdin) if f[:1] == ["LOAD"]]
+sys.exit(not loads or min(loads) < 0x200000)' || fail "L2 guest has a PT_LOAD segment below 0x200000"
+
+# Headless crosvm with its default Minijail sandbox and built-in seccomp
+# policies, linked as a static PIE so the initramfs needs no library closure.
+read_crosvm_lock
+crosvm_source="$cache/crosvm-$crosvm_commit"
+[ -d "$crosvm_source" ] || fail "Missing $crosvm_source. Run make fetch-crosvm in the builder with network access."
+verify_crosvm "$crosvm_source/src"
+host_triple=$(rustc -vV | sed -n 's/^host: //p')
+host_variable=$(printf '%s' "$host_triple" | tr 'a-z-' 'A-Z_')
+target_cc=x86_64-linux-gnu-gcc
+env HOME="$work" CARGO_HOME="$work/cargo-home" CARGO_TARGET_DIR="$work/crosvm-target" \
+    PYTHONDONTWRITEBYTECODE=1 PKG_CONFIG_ALLOW_CROSS=1 LIBCLANG_PATH=/usr/lib/llvm-19/lib \
+    "CARGO_TARGET_${host_variable}_LINKER=clang-19" "CC_$(printf '%s' "$host_triple" | tr - _)=clang-19" \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$target_cc CC_x86_64_unknown_linux_gnu=$target_cc \
+    AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
+    BINDGEN_EXTRA_CLANG_ARGS="--target=x86_64-linux-gnu -I/usr/x86_64-linux-gnu/include" \
+    RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=$crosvm_source=/build/crosvm --remap-path-prefix=$work=/build/kimbap" \
+    cargo build --quiet --offline --locked --release --no-default-features --target x86_64-unknown-linux-gnu \
+        --jobs "$jobs" --manifest-path "$crosvm_source/src/Cargo.toml" \
+        --config "source.crates-io.replace-with='vendored'" \
+        --config "source.vendored.directory='$crosvm_source/vendor'"
+crosvm_binary="$work/crosvm-target/x86_64-unknown-linux-gnu/release/crosvm"
+x86_64-linux-gnu-strip -o "$work/crosvm" "$crosvm_binary"
 
 stage=$(mktemp -d "$work/stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -179,11 +256,19 @@ dir /run 0755 0 0
 dir /mnt 0755 0 0
 dir /sbin 0755 0 0
 slink /sbin/modprobe /bin/busybox 0777 0 0
-file /init $root/host/initramfs/init 0755 0 0
+file /init $work/kimbap-init 0755 0 0
+dir /etc 0755 0 0
+dir /etc/kimbap 0755 0 0
+file /etc/kimbap/startup $root/host/initramfs/startup 0755 0 0
 file /bin/busybox $busybox/busybox 0755 0 0
 file /bin/kimbap-discover $root/host/initramfs/discover 0755 0 0
 file /bin/kimbap-kvm-probe $work/kvm-probe 0755 0 0
+file /bin/kimbap-stamp $work/kimbap-stamp 0755 0 0
+file /bin/crosvm $work/crosvm 0755 0 0
+dir /var 0755 0 0
+dir /var/empty 0755 0 0
 EOF
+install -D -m 0644 "$work/l2-guest.elf" "$stage/lib/kimbap/l2-guest.elf"
 python3 - "$stage" >> "$stage/initramfs.list" <<'PY'
 import sys
 from pathlib import Path
@@ -205,12 +290,13 @@ PY
 install -m 0644 "$object/arch/x86/boot/bzImage" "$stage/bzImage"
 install -m 0644 "$object/vmlinux" "$stage/vmlinux"
 install -m 0644 "$object/.config" "$stage/kernel.config"
+install -m 0755 "$crosvm_binary" "$stage/crosvm"
 (
     cd "$stage"
-    sha256sum bzImage init.cpio vmlinux kernel.config > SHA256SUMS
+    sha256sum bzImage init.cpio vmlinux kernel.config crosvm > SHA256SUMS
 )
 mkdir -p "$artifacts"
-for artifact in bzImage init.cpio vmlinux kernel.config SHA256SUMS; do
+for artifact in bzImage init.cpio vmlinux kernel.config crosvm SHA256SUMS; do
     mv "$stage/$artifact" "$artifacts/$artifact"
 done
 

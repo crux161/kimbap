@@ -4,18 +4,19 @@ Kimbap is a Linux/KVM appliance for booting KUMO. The first hardware target is t
 
 ## Phase 0 development build
 
-The build produces an amd64 kernel and static BusyBox initramfs. The Linux build container can run on either arm64 or amd64. The builder pins its Debian image and package snapshots. `make fetch` downloads and verifies both source archives against [the lockfile](build/sources.lock). Build with the source cache mounted and the container network disabled.
+The build produces an amd64 kernel and static BusyBox initramfs. The Linux build container can run on either arm64 or amd64. The builder pins its Debian image and package snapshots. `make fetch` downloads and verifies both source archives against [the lockfile](build/sources.lock). The builder also installs hash-pinned upstream Rust 1.88.0 for crosvm. `make fetch-crosvm` runs in the builder with network access. It checks out the crosvm and Minijail commits in [the crosvm lockfile](build/crosvm.lock) and vendors the crates that crosvm's `Cargo.lock` pins. Build with the source cache mounted and the container network disabled.
 
 ```sh
 make fetch
 docker build -f build/Containerfile -t kimbap-builder build
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kimbap-builder make fetch-crosvm
 docker run --rm --network=none --user "$(id -u):$(id -g)" \
   -v "$PWD:/workspace" kimbap-builder make JOBS=8 image
 ```
 
 The broad genkernel is the default. Use `make PROFILE=nuc7i5dnhe config` in the container to resolve the starter install recipe, or `make PROFILE=nuc7i5dnhe image` to build it. Set `MACHINE_CONFIG` to a recipe mounted inside the container to supply your own. A separate `OUT` is required when a profile's recipe changes. Kbuild uses ccache for incremental work. For an independent rebuild, set `USE_CCACHE=0`, `CACHE=/workspace/out/cache`, and a fresh absolute `OUT`.
 
-Each profile emits `bzImage`, `init.cpio`, `vmlinux`, `kernel.config`, and `SHA256SUMS` under `out/<profile>/`. The Phase 0 archive stages kernel-matched modules and provides a serial shell. The checked-in NUC fragment comes from a physical NUC7i5DNHE PXE capture with genkernel 6.18.69. Run discovery again when installing on a different unit or changing the hardware. Install pruning, signed UKI generation, and slot promotion are later milestones.
+Each profile emits `bzImage`, `init.cpio`, `vmlinux`, `kernel.config`, and `SHA256SUMS` under `out/<profile>/`. The archive stages kernel-matched modules, a headless static crosvm with its default Minijail sandbox and built-in seccomp policies, and a small L2 test guest. `/init` is a static PID 1. It moves the root off the initramfs `rootfs` mount so Minijail can call `pivot_root`, runs `/etc/kimbap/startup`, reaps every process, and then keeps a serial shell. A failed startup prints `KIMBAP_STARTUP_FAILED` before the shell starts. `SIGTERM` powers off and Ctrl-Alt-Del reboots, after a 3-second grace period for other processes. Call BusyBox applets through `/bin/busybox` in the shell. The checked-in NUC fragment comes from a physical NUC7i5DNHE PXE capture with genkernel 6.18.69. Run discovery again when installing on a different unit or changing the hardware. Install pruning, signed UKI generation, and slot promotion are later milestones.
 
 Run `make fetch-nuc-firmware` before building a NUC image. The slim profile stages the checksum-pinned Intel 8265 API 36 microcode, Kaby Lake DMC firmware, and signed wireless regulatory database with their license files. [NUC firmware sources and hashes](build/nuc-firmware.lock)
 
@@ -39,7 +40,7 @@ For the slim PXE test, build `make PROFILE=nuc7i5dnhe nuc-verify-efi` in a fresh
 
 ## Boot smoke
 
-The runner uses Python 3.11 or later and QEMU with the `pc-q35-9.2` machine type. On amd64 Linux, enable L0 KVM nesting and grant access to `/dev/kvm`. The KVM smoke expects the init marker, an L1 `/dev/kvm` device, and `KIMBAP_KVM_READY`. On every boot, `/init` runs the static KVM probe, which creates a VM and vCPU and runs a real-mode guest through a known port write and HLT. It timestamps each step against `CLOCK_BOOTTIME`. A missing or denied `/dev/kvm` prints one `KIMBAP_KVM_FAILED` line and boot continues. Discovery and NUC verification reports include the probe transcript. Use `make run` for the interactive serial console or `make smoke` for a single automated boot.
+The runner uses Python 3.11 or later and QEMU with the `pc-q35-9.2` machine type. On amd64 Linux, enable L0 KVM nesting and grant access to `/dev/kvm`. The KVM smoke expects the init marker, an L1 `/dev/kvm` device, and `KIMBAP_KVM_READY`. On every boot, `/init` runs the static KVM probe, which creates a VM and vCPU and runs a real-mode guest through a known port write and HLT. It timestamps each step against `CLOCK_BOOTTIME`. A missing or denied `/dev/kvm` prints one `KIMBAP_KVM_FAILED` line and boot continues. Startup then launches crosvm on the L2 guest. The guest prints `KIMBAP_L2_READY` on COM1 and requests a reset. `KIMBAP_CROSVM_READY` requires that line and a clean crosvm exit. A failed sandboxed launch records crosvm's stderr and retries once with `--disable-sandbox` to separate jail setup from KVM problems. Discovery and NUC verification reports include this timing transcript. Use `make run` for the interactive serial console or `make smoke` for a single automated boot.
 
 ```sh
 python3 scripts/qemu/host.py smoke --attempts 3

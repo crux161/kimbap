@@ -100,8 +100,8 @@ for connector in /sys/class/drm/card*-*/status; do
     emit "drm-connector${tab}${name##*/}${tab}$status"
 done
 [ ! -c /dev/kvm ] || emit "kvm${tab}/dev/kvm"
-if [ -r /run/kimbap-kvm-probe.log ]; then
-    while IFS= read -r line; do emit "kvm-probe${tab}$line"; done < /run/kimbap-kvm-probe.log
+if [ -r /run/kimbap-phase1.log ]; then
+    while IFS= read -r line; do emit "phase1${tab}$line"; done < /run/kimbap-phase1.log
 fi
 emit KIMBAP_DISCOVERY_END
 emit "Discovery capture saved to $capture"
