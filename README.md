@@ -15,7 +15,7 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
 
 The broad genkernel is the default. Use `make PROFILE=nuc7i5dnhe config` in the container to resolve the starter install recipe, or `make PROFILE=nuc7i5dnhe image` to build it. Set `MACHINE_CONFIG` to a recipe mounted inside the container to supply your own. A separate `OUT` is required when a profile's recipe changes. Kbuild uses ccache for incremental work. For an independent rebuild, set `USE_CCACHE=0`, `CACHE=/workspace/out/cache`, and a fresh absolute `OUT`.
 
-Each profile emits `bzImage`, `init.cpio`, `vmlinux`, `kernel.config`, and `SHA256SUMS` under `out/<profile>/`. The Phase 0 archive stages kernel-matched modules and provides a serial shell. The checked-in NUC fragment is a starting point for physical discovery. Install pruning, signed UKI generation, and slot promotion are later milestones.
+Each profile emits `bzImage`, `init.cpio`, `vmlinux`, `kernel.config`, and `SHA256SUMS` under `out/<profile>/`. The Phase 0 archive stages kernel-matched modules and provides a serial shell. The checked-in NUC fragment comes from a physical NUC7i5DNHE PXE capture with genkernel 6.18.69. Run discovery again when installing on a different unit or changing the hardware. Install pruning, signed UKI generation, and slot promotion are later milestones.
 
 ## NUC7i5DNHE first-boot discovery
 
