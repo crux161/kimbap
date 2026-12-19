@@ -223,13 +223,17 @@ verify_crosvm "$crosvm_source/src"
 host_triple=$(rustc -vV | sed -n 's/^host: //p')
 host_variable=$(printf '%s' "$host_triple" | tr 'a-z-' 'A-Z_')
 target_cc=x86_64-linux-gnu-gcc
+# getrandom 0.3 finds glibc's getrandom through dlsym, which in a static binary
+# runs glibc's static dlopen code inside jailed devices; their seccomp policies
+# kill virtio-rng for it. The linux_raw backend issues the getrandom syscall
+# directly, which every device policy allows.
 env HOME="$work" CARGO_HOME="$work/cargo-home" CARGO_TARGET_DIR="$work/crosvm-target" \
     PYTHONDONTWRITEBYTECODE=1 PKG_CONFIG_ALLOW_CROSS=1 LIBCLANG_PATH=/usr/lib/llvm-19/lib \
     "CARGO_TARGET_${host_variable}_LINKER=clang-19" "CC_$(printf '%s' "$host_triple" | tr - _)=clang-19" \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$target_cc CC_x86_64_unknown_linux_gnu=$target_cc \
     AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
     BINDGEN_EXTRA_CLANG_ARGS="--target=x86_64-linux-gnu -I/usr/x86_64-linux-gnu/include" \
-    RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=$crosvm_source=/build/crosvm --remap-path-prefix=$work=/build/kimbap" \
+    RUSTFLAGS="-C target-feature=+crt-static --cfg getrandom_backend=\"linux_raw\" --remap-path-prefix=$crosvm_source=/build/crosvm --remap-path-prefix=$work=/build/kimbap" \
     cargo build --quiet --offline --locked --release --no-default-features --target x86_64-unknown-linux-gnu \
         --jobs "$jobs" --manifest-path "$crosvm_source/src/Cargo.toml" \
         --config "source.crates-io.replace-with='vendored'" \
@@ -269,6 +273,15 @@ dir /var 0755 0 0
 dir /var/empty 0755 0 0
 EOF
 install -D -m 0644 "$work/l2-guest.elf" "$stage/lib/kimbap/l2-guest.elf"
+# Phase 2: KUMO's ESP disk image and crosvm guest firmware, when given. The
+# firmware comes from build/guest-firmware.sh and the image from build/kumo-esp.py.
+if [ -n "${KUMO_ESP:-}" ]; then
+    firmware=${GUEST_FIRMWARE:-"$root/out/guest-firmware"}
+    [ -f "$KUMO_ESP" ] || fail "KUMO_ESP $KUMO_ESP does not exist"
+    (cd "$firmware" && sha256sum -c --quiet SHA256SUMS) || fail "Guest firmware in $firmware fails its SHA256SUMS"
+    install -m 0644 "$KUMO_ESP" "$stage/lib/kimbap/kumo-esp.img"
+    install -m 0644 "$firmware/CROSVM_CODE.fd" "$firmware/CROSVM_VARS.fd" "$stage/lib/kimbap/"
+fi
 python3 - "$stage" >> "$stage/initramfs.list" <<'PY'
 import sys
 from pathlib import Path

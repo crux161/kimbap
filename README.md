@@ -71,3 +71,21 @@ python3 scripts/timing/phase1.py summarize out/timing-nuc/runs --out out/timing-
 
 The harness serves the image itself and keeps the first report from each boot. It stops the PXE server after the last run or after a boot that does not report.
 
+
+## Phase 2: KUMO on crosvm
+
+The host can boot KUMO from its ESP under crosvm's guest UEFI firmware. `KIMBAP_KUMO_LAUNCH`, a `KIMBAP_KUMO_SERIAL` line per guest serial line, `KIMBAP_KUMO_READY` on `x86_64 MUREX userland online: Sora serving; HALTING.`, and `KIMBAP_KUMO_EXIT` join the Phase 1 markers on the same clock. KUMO halts after that line and crosvm keeps a halted guest running, so startup stops crosvm through its control socket once the marker arrives. A launch that does not reach the marker within 30 s prints crosvm's stderr and retries once unsandboxed.
+
+The firmware is ChromiumOS's crosvm build of OVMF: upstream `edk2-stable202211` and ten crosvm patches, pinned in [the firmware lockfile](build/edk2-crosvm.lock) with the patches under `build/edk2-crosvm/`. `make fetch-guest-firmware` needs network access. `make guest-firmware` runs offline in the builder and writes `CROSVM_CODE.fd`, `CROSVM_VARS.fd`, and `SHA256SUMS` to `out/guest-firmware`.
+
+KUMO needs one carried patch at the pinned commit (see the patch header in `build/kumo-patches/`). Build its amd64 image with the KUMO toolchain on the development machine, then package the staged ESP in the builder. `kumo-esp.py` writes a GPT disk with fixed GUIDs, volume ID, file order, and timestamps, so the same staged tree gives the same image.
+
+```sh
+git submodule update --init vendor/kumo
+git -C vendor/kumo apply ../../build/kumo-patches/0001-x86-first-light.patch
+(cd vendor/kumo && cargo xtask image --arch x86_64 --hardware generic-uefi-x86_64)
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kimbap-builder make fetch-guest-firmware
+docker run --rm --network=none --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kimbap-builder make guest-firmware kumo-esp
+```
+
+Set `KUMO_ESP=/workspace/out/kumo-esp.img` when building an image (with `GUEST_FIRMWARE` if the firmware lives elsewhere) to stage the ESP and firmware under `/lib/kimbap`. Without `KUMO_ESP` the host image is unchanged from Phase 1. The NUC lane of `scripts/timing/phase1.py` serves such an image unchanged, and its reports carry the KUMO markers.

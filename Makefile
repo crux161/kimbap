@@ -3,9 +3,13 @@ CACHE ?= $(CURDIR)/out/cache
 PROFILE ?= genkernel
 MACHINE_CONFIG ?= host/kernel/configs/nuc7i5dnhe/machine-hardware.config
 JOBS ?= 4
-export OUT CACHE PROFILE MACHINE_CONFIG JOBS
+GUEST_FIRMWARE ?= $(CURDIR)/out/guest-firmware
+KUMO_STAGED ?= vendor/kumo/build/images/generic-uefi-x86_64
+KUMO_ESP_IMAGE ?= $(CURDIR)/out/kumo-esp.img
+export OUT CACHE PROFILE MACHINE_CONFIG JOBS GUEST_FIRMWARE
 
-.PHONY: all fetch fetch-crosvm fetch-nuc-firmware config image discovery-efi nuc-verify-efi run smoke
+.PHONY: all fetch fetch-crosvm fetch-nuc-firmware fetch-guest-firmware guest-firmware kumo-esp config image \
+	discovery-efi nuc-verify-efi run smoke
 all: image
 
 fetch fetch-crosvm config image discovery-efi nuc-verify-efi:
@@ -13,6 +17,16 @@ fetch fetch-crosvm config image discovery-efi nuc-verify-efi:
 
 fetch-nuc-firmware:
 	python3 build/nuc-firmware.py "$(CACHE)/nuc-firmware" fetch
+
+fetch-guest-firmware:
+	./build/guest-firmware.sh fetch
+
+guest-firmware:
+	./build/guest-firmware.sh build
+
+# Package KUMO's staged ESP (cargo xtask image in vendor/kumo) as a GPT disk image.
+kumo-esp:
+	python3 build/kumo-esp.py "$(KUMO_STAGED)" "$(KUMO_ESP_IMAGE)"
 
 run smoke:
 	python3 scripts/qemu/host.py $@ --images "$(OUT)/$(PROFILE)"

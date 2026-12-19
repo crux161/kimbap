@@ -1,0 +1,20 @@
+# Guest UEFI firmware for crosvm: CROSVM_CODE.fd and CROSVM_VARS.fd.
+# Recipe and patches from ChromiumOS sys-firmware/edk2-ovmf-crosvm-202211-r9,
+# chromiumos-overlay commit 5eab307cbef5359a4b78a1b7b8ee84da24951efa.
+# Tarball SHA-512 sums match that overlay's Manifest.
+#
+# archive sha256  archive  URL
+archive b7276c0496bf4983265bf3f9886b563af1ae6e93aade91f4634ead2b1338d1b4  edk2-stable202211.tar.gz  https://github.com/tianocore/edk2/archive/edk2-stable202211.tar.gz
+archive 1fd50d67ef912347c15be08d5ea944ef78311014efbc15fd1fd91e7a8b821ad2  openssl-d82e959e621a3d597f1e0d50ff8c2d8b96915fd7.tar.gz  https://github.com/openssl/openssl/archive/d82e959e621a3d597f1e0d50ff8c2d8b96915fd7.tar.gz
+archive 6d6cacce05086b7debe75127415ff9c3661849f564fe2f5f3b0383d48aa4ed77  brotli-f4153a09f87cbb9c826d8fc12c74642bb2d879ea.tar.gz  https://github.com/google/brotli/archive/f4153a09f87cbb9c826d8fc12c74642bb2d879ea.tar.gz
+# patch sha256  file (applied in this order with patch -p1)
+patch d485da2fb168d86f165a910b7939bd3128cac66cbc85845ae758c4a9ea1a643d  0001-BaseTools-Use-BUILD_CC-when-checking-gcc-version-in-.patch
+patch a4b63428bd3c2c8785b2fd00f129a85ec4f7fa82ca966e0ed5f7ba502cbf4394  0002-crosvm-create-new-dsc-for-Crosvm.patch
+patch a6f4da35bc46f21308ec8ecde4fcd0a4fde09f2046925ca51ea88a31c10fb0ae  0003-re-enable-RTC-now-that-crosvm-is-fixed.patch
+patch ff5689f0d328d1f9b08b13761149dafc57108d953a4fae2b16ad7930ed7268ff  0004-crosvm-swap-CR-and-LF-characters-for-serial.patch
+patch 543493291725d1baf2a7cf6e164514baaf85f0c298bbf83c065994057b3d93c3  0005-crosvm-always-use-CloudHv-ACPI-tables.patch
+patch 02748fc6eeaff6d8b58625c4dfd04837044303123da256c3cdea8fd33e8b14b0  0006-crosvm-search-for-RSD-PTR-manually.patch
+patch ab10f4314651b1002101b606faebd6e07b0f0de0e6de95433fdcd4719ee0e062  0007-crosvm-always-use-Xen-platform-console.patch
+patch b148a7bddcc345812ca745d50b6692021b58e815ce6603a90bcb397309089332  0008-crosvm-fix-SMBIOS-table-entry-for-crosvm.patch
+patch a16e8e87ce72e0ae3004bb375433130b2cba94c23635afea2616be604ca632df  0009-crosvm-remove-shell-app.patch
+patch dd29d6b4f909c60a9560b3a9b5194cff3d0b773ae37bc87bac271463bf174da6  0010-crosvm-detect-boot-cpu-count-from-acpi-madt.patch

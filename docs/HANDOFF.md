@@ -1,6 +1,6 @@
-# Kimbap handoff: Phase 1 host done, KUMO first light next
+# Kimbap handoff: KUMO first light on crosvm reached
 
-Written 2026-12-19 at commit `617c6b7` plus the license and this file. Read the [roadmap](../ROADMAP.md) for the architecture and the [README](../README.md) for exact build commands. This note covers what is true now, what we learned the hard way, and the shortest path to KUMO first light.
+Written 2026-12-19, updated the same day after KUMO first light. Read the [roadmap](../ROADMAP.md) for the architecture and the [README](../README.md) for exact build commands. This note covers what is true now, what we learned the hard way, and what remains of Phase 2.
 
 ## Where things stand
 
@@ -29,7 +29,7 @@ Nearly all of the boot time is the kernel. The boot clock starts in early kernel
 
 - **Nested lane.** The roadmap gate is written for 10 nested starts on an amd64 Linux KVM runner, and so far there are only hardware runs. `scripts/timing/phase1.py qemu --images out/nuc7i5dnhe --runs 10 --out out/timing-qemu` is ready but has not run. No such runner was available, since development happened on an Apple-silicon Mac.
 - **Reproducibility.** The Phase 0 reproducibility gate (two clean builds with identical hashes) predates crosvm. Recheck it with crosvm in the archive. Look first at the `--remap-path-prefix` flags and `SOURCE_DATE_EPOCH` in `build/phase0.sh`.
-- **syslog noise.** crosvm prints `syslog init failed` because there is no `/dev/log`. It is harmless. Pass `--no-syslog` (a global crosvm flag) when you next touch the launch line.
+- **syslog noise.** crosvm prints `syslog init failed` because there is no `/dev/log`. It is harmless, and `--no-syslog` does not silence it at this pin (the KUMO launch passes it and still logs the line).
 
 ## Working with the NUC
 
@@ -54,18 +54,45 @@ Each of these cost a NUC boot to find. Keep the fixes.
 6. **Recipe changes need a fresh `OUT`.** `phase0.sh` refuses a changed kernel recipe in an old build tree. Initramfs-only changes can reuse the tree.
 7. **Debian's Rust is too old.** trixie has rustc 1.85, and crosvm pins 1.88. Arm64 builders cross-compile, with `clang-19` linking build scripts on the host side.
 8. **Probe success does not prove VMM readiness.** The probe uses no IRQ chip, Unix sockets, or jail. Every crosvm failure above came after a clean `KIMBAP_KVM_READY`.
+9. **Static glibc and `dlsym` inside jails.** `getrandom` 0.3 resolves glibc's `getrandom` with `dlsym`. In the static crosvm this runs glibc's static-dlopen code inside the jailed virtio-rng process, whose seccomp policy kills it with SIGSYS the first time the guest asks for entropy. Here that was Nijigumo's `EFI_RNG_PROTOCOL` seed read. The build passes `--cfg getrandom_backend="linux_raw"`, so the crate makes the plain `getrandom` syscall. Expect the same class of failure from any other device that reaches libc through `dlsym`. The kernel has no audit support, so a seccomp kill shows only as `killed by signal 31` in crosvm's stderr, without the syscall number.
 
-## Next: KUMO first light on crosvm (Phase 2)
+## KUMO first light (Phase 2)
 
-The goal is the roadmap's Phase 2 gate: unchanged KUMO reaches `x86_64 MUREX userland online: Sora serving; HALTING.` on COM1 under crosvm, 10 of 10 times, within 30 s. On the way, Nijigumo's own console output on COM1 is the first light worth celebrating. A suggested order:
+On one AMT cold boot of the NUC, jailed crosvm booted KUMO, with one carried patch (see below), from its ESP under crosvm's OVMF and printed `x86_64 MUREX userland online: Sora serving; HALTING.` Startup then stopped crosvm through its control socket, status 0.
 
-1. **Reference first.** In `vendor/kumo` (pinned at `3145428139c0`), run `cargo xtask image --arch x86_64 --hardware generic-uefi-x86_64` and then `cargo xtask x86-niji-smoke`. This proves the payload with QEMU and OVMF and gives the transcript to compare against. It needs `qemu-system-x86_64` and OVMF, and runs fine under TCG on a Mac.
-2. **Pin guest firmware.** ADR 002 calls for a crosvm-targeted EDK2/OVMF `CROSVM_CODE.fd` and a matching VARS template. Confirm the source and build recipe against the ChromiumOS `reference_vm` README linked in the roadmap. Pin it like crosvm (commit plus hashes), build it in the container, and record a SHA-256 for the `.fd` files.
-3. **Package the ESP.** Turn `build/images/generic-uefi-x86_64/` into a raw GPT/FAT image with fixed geometry, GUIDs, volume ID, timestamps, and file order, per the roadmap's KUMO baseline section. Keep `EFI/BOOT/BOOTX64.EFI` and `EFI/KUMO/`.
-4. **Get it onto the host.** The NUC boots diskless over PXE, so the ESP, the firmware, and a per-run VARS copy must ride in the initramfs. They could instead be fetched once at boot, which keeps the archive small. Measure the ESP size before deciding.
-5. **Launch.** Start from the roadmap line: `crosvm run --cpus 1 --mem 1088 --bios CROSVM_CODE.fd --pflash path=vars.fd --block path=kumo-esp.img,ro=true --serial hardware=serial,num=1,type=stdout,stdin`. `--bios`, `--pflash`, and `--block` are available in the current headless build. Reuse `launch_crosvm` in `startup`, which already timestamps each guest serial line, records stderr, and retries unsandboxed once for diagnosis.
-6. **Stopping is your job.** KUMO prints the Sora marker and then halts, and crosvm will not exit on a halted guest. Watch the serial stream for the marker, then stop crosvm through its control socket (`crosvm stop <socket>` with `--socket` at launch) or kill it. Keep the 30 s bound. The current launch helper assumes the guest exits by itself, so this is the main change it needs.
-7. **No GOP yet.** A headless crosvm has no display device, and Nijigumo reports `framebuffer: absent` and carries on. Serial-only first light is expected. Display (ADR 003, `virtio-gpu` behind Weston) is Phase 4 work, and it needs crosvm's `gpu` feature and a much bigger dependency closure.
-8. **Then the gate.** Extend `scripts/timing/phase1.py`, or add a Phase 2 sibling, to require the Sora marker and record launch to Nijigumo output and launch to marker. Reuse the AMT lane for hardware runs and the `qemu` lane for nested runs.
+| Marker (boot clock) | Time |
+| --- | --- |
+| `KIMBAP_KVM_READY` | 0.244 s |
+| `KIMBAP_CROSVM_READY` (Phase 1 L2, sandboxed) | 0.347 s |
+| `KIMBAP_KUMO_LAUNCH` (sandboxed) | 0.348 s |
+| Nijigumo banner on COM1 | 1.127 s |
+| `[MUREX] KUMO x86_64 first light` | 4.231 s |
+| `KIMBAP_KUMO_READY` (Sora serving) | 5.479 s |
+| `KIMBAP_KUMO_EXIT` | 5.545 s, status 0 |
 
-Expect at least one more kernel-config surprise on the host side. Candidates are virtio-blk backends, which need file I/O only, and anything crosvm's block or pflash devices open. The unsandboxed retry and the stderr capture in `startup` exist to turn each surprise into a one-boot fix.
+Launch to Sora is 5.13 s, well inside the 30 s gate bound. 3.0 s of it is Nijigumo's unconditional "Press a key within 3s to pause" window (`prompt_pause` in `boot/niji-uefi/src/main.rs`). Firmware to the Nijigumo banner takes 0.78 s, and the kernel's self-checks take about 1.2 s.
+
+**What was added**
+
+- `build/edk2-crosvm.lock`, `build/edk2-crosvm/` and `build/guest-firmware.sh` (`make fetch-guest-firmware`, `make guest-firmware`). The firmware is ChromiumOS `sys-firmware/edk2-ovmf-crosvm-202211-r9`, upstream `edk2-stable202211` with ten crosvm patches, from chromiumos-overlay `5eab307c`. The tarballs match that overlay's Manifest. It builds offline with Debian's GCC 14. The BaseTools host utilities need GCC 14's new errors relaxed, while the firmware itself builds unmodified. `SECURE_BOOT_ENABLE` is on, as in ChromiumOS, but no keys are enrolled, so Secure Boot is not enforced.
+- `build/kumo-esp.py` (`make kumo-esp`) writes a 10 MiB GPT disk with the staged ESP at 1 MiB, with fixed GUIDs, volume ID, file order and timestamps. Two builds produced identical bytes.
+- `build/kumo-patches/0001-x86-first-light.patch`, which is applied to `vendor/kumo` before `cargo xtask image`.
+- `launch_kumo` in `host/initramfs/startup`, staged when the image is built with `KUMO_ESP`.
+- The builder image gained `gcc`, `g++`, `nasm`, `acpica-tools`, `uuid-dev` and `mtools`.
+
+**Upstream KUMO issues found** (both carried in the patch, and worth fixing in KUMO itself)
+
+- The x86 lane had rotted. J975 (`5dbce79b`) added a process-koid query to every native program's startup, so the hello self-check sees 5 syscalls. `kernel/src/lib.rs` still demanded 4, and halted before Sora on every x86 boot.
+- A clean clone cannot build. Five vendored crates (`base64ct`, `cpufeatures`, `crypto-common`, `ruzstd`, `typenum`) list `Cargo.lock` in `.cargo-checksum.json`, but the files were never committed. The patch adds copies that match the recorded checksums. The workspace root `Cargo.lock` is not tracked either.
+- `cargo xtask x86-niji-smoke` still fails after the fix, because it expects `NIJIGUMO BOOTINFO Check     ABIv3` while the kernel prints `ABIv5` (since J971). The QEMU boot itself reaches Sora.
+
+## Next: the Phase 2 gate
+
+1. **Ten runs.** The roadmap gate is 10 of 10 boots reaching the Sora marker within 30 s. Teach `scripts/timing/phase1.py` (or a Phase 2 sibling) to require `KIMBAP_KUMO_READY` with label `sandboxed`, and to report launch to Nijigumo banner and launch to Sora. Then run the AMT lane with `--runs 10`. The current harness already serves Phase 2 images and saves their reports.
+2. **Nested lane.** As for Phase 1, the amd64 Linux KVM runner has not been exercised.
+3. **Decide on KUMO's pause.** Removing or shortening the 3 s `prompt_pause` window, perhaps behind a `nijigumo.conf` option, is a KUMO change. It would bring launch to Sora near 2 s.
+4. **Land the KUMO fixes upstream,** then move the submodule pin and delete the carried patch.
+5. **Secure Boot and VARS.** The ChromiumOS reference VM enrolls keys into the VARS template with `virt-fw-vars`. Kimbap copies the empty template per run. Decide whether KUMO should boot under enforced Secure Boot before signing Nijigumo.
+6. **Size.** The NUC image is 17.9 MB, up from 14.96 MB in Phase 1. The bzImage compresses the embedded ESP (5.3 MB of payload, including both `initrd.img` and `initrd.img.zst`) and the 4 MiB firmware. Dropping the uncompressed initrd from the ESP is a KUMO image-plan question.
+
+Display (ADR 003, `virtio-gpu` behind Weston) remains Phase 4 work. Nijigumo found no GOP under headless crosvm and continued as designed.

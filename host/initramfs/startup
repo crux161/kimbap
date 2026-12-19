@@ -45,6 +45,56 @@ launch_crosvm() {
     return 1
 }
 
+# Phase 2: boot KUMO from its ESP image under crosvm's guest UEFI firmware.
+# KUMO halts after its final marker and crosvm keeps a halted guest alive, so
+# the serial reader stops crosvm through its control socket once the marker
+# arrives; status 0 then means a clean stop. Each run gets a fresh
+# copy of the firmware variables.
+kumo_marker="x86_64 MUREX userland online: Sora serving; HALTING."
+launch_kumo() {
+    label=$1
+    shift
+    /bin/busybox cp /lib/kimbap/CROSVM_VARS.fd /run/kumo-vars.fd
+    /bin/kimbap-stamp KIMBAP_KUMO_LAUNCH "$label"
+    {
+        status=0
+        /bin/busybox timeout 30 /bin/crosvm --no-syslog run --cpus 1 --mem 1088 \
+            --bios /lib/kimbap/CROSVM_CODE.fd --pflash path=/run/kumo-vars.fd \
+            --block path=/lib/kimbap/kumo-esp.img,ro=true \
+            --socket "/run/kumo-$label.sock" \
+            --serial type=stdout,hardware=serial,num=1 "$@" 2> "/run/kumo-$label.err" &
+        echo "$!" > "/run/kumo-$label.pid"
+        wait "$!" || status=$?
+        echo "$status" > "/run/kumo-$label.status"
+    } | while IFS= read -r line; do
+        line=${line%"$cr"}
+        /bin/kimbap-stamp KIMBAP_KUMO_SERIAL "$label" "$line"
+        case "$line" in
+            *"$kumo_marker"*)
+                /bin/kimbap-stamp KIMBAP_KUMO_READY "$label"
+                # A graceful stop lets the jailed device processes release the
+                # serial pipe; a signal is the fallback.
+                if ! /bin/crosvm --no-syslog stop "/run/kumo-$label.sock" > /dev/null 2>&1; then
+                    read -r pid < "/run/kumo-$label.pid"
+                    /bin/busybox kill "$pid" 2> /dev/null || :
+                fi
+                ;;
+        esac
+    done
+    read -r status < "/run/kumo-$label.status"
+    /bin/kimbap-stamp KIMBAP_KUMO_EXIT "$label" "$status"
+    if /bin/busybox grep -q "^KIMBAP_KUMO_READY$tab.*$tab$label\$" "$timings"; then
+        return 0
+    fi
+    count=0
+    while IFS= read -r line && [ "$count" -lt 40 ]; do
+        printf 'KIMBAP_KUMO_STDERR\t%s\t%s\n' "$label" "$line"
+        count=$((count + 1))
+    done < "/run/kumo-$label.err"
+    printf 'KIMBAP_KUMO_FAILED\t-\t%s\t%s\n' "$label" "$status"
+    return 1
+}
+
 phase1() {
     /bin/kimbap-stamp KIMBAP_INIT_READY
     if [ -c /dev/kvm ]; then
@@ -54,6 +104,9 @@ phase1() {
     /bin/kimbap-kvm-probe 2>&1 || return 0
     # On failure, one unsandboxed run separates jail setup from KVM problems.
     launch_crosvm sandboxed || launch_crosvm unsandboxed --disable-sandbox || :
+    if [ -f /lib/kimbap/kumo-esp.img ]; then
+        launch_kumo sandboxed || launch_kumo unsandboxed --disable-sandbox || :
+    fi
 }
 
 phase1 > "$timings" 2>&1 || :

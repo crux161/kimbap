@@ -10,9 +10,9 @@ RUN rm -f /etc/apt/sources.list.d/debian.sources \
     && dpkg --add-architecture amd64 \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
-        bc binutils-x86-64-linux-gnu bison bzip2 ca-certificates ccache clang-19 curl flex gcc-x86-64-linux-gnu \
-        git kmod lbzip2 libc6-dev-amd64-cross libcap-dev:amd64 libclang-19-dev libelf-dev libssl-dev lld-19 llvm-19 \
-        make pkg-config python3 xz-utils \
+        acpica-tools bc binutils-x86-64-linux-gnu bison bzip2 ca-certificates ccache clang-19 curl flex g++ gcc \
+        gcc-x86-64-linux-gnu git kmod lbzip2 libc6-dev-amd64-cross libcap-dev:amd64 libclang-19-dev libelf-dev libssl-dev lld-19 llvm-19 \
+        make mtools nasm pkg-config python3 uuid-dev xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
 # Pinned upstream Rust for crosvm (its rust-toolchain asks for 1.88.0). Debian trixie ships an older rustc.

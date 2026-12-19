@@ -1,0 +1,229 @@
+From 048df4b46360f72d9e148cbc2605e7d5e13fef3a Mon Sep 17 00:00:00 2001
+From: yoshiki iguchi <yoshiki@google.com>
+Date: Thu, 19 Nov 2026 06:16:03 +0000
+Subject: [PATCH] [crosvm] detect boot CPU count from ACPI MADT
+
+When QEMU fw_cfg is unavailable under crosvm, read the boot CPU count
+from the ACPI MADT table in memory so MpInitLib waits for all APs to
+check in during initial bringup instead of timing out after 50ms under
+nested virtualization. Also wait for NumApsExecuting to reach 0 before
+FreeResetVector restores WakeupBuffer.
+
+BUG=b:582144275
+
+Change-Id: I33e4ca50b352daa648e711379350a924281a5d53
+---
+ OvmfPkg/Library/PlatformInitLib/Platform.c | 145 ++++++++++++++++++++-
+ UefiCpuPkg/Library/MpInitLib/MpLib.c       |  12 +-
+ 2 files changed, 151 insertions(+), 6 deletions(-)
+
+diff --git a/OvmfPkg/Library/PlatformInitLib/Platform.c b/OvmfPkg/Library/PlatformInitLib/Platform.c
+index 2582689..3708926 100644
+--- a/OvmfPkg/Library/PlatformInitLib/Platform.c
++++ b/OvmfPkg/Library/PlatformInitLib/Platform.c
+@@ -20,6 +20,7 @@
+ #include <Library/DebugLib.h>
+ #include <Library/HobLib.h>
+ #include <Library/IoLib.h>
++#include <IndustryStandard/Acpi.h>
+ #include <IndustryStandard/I440FxPiix4.h>
+ #include <IndustryStandard/Microvm.h>
+ #include <IndustryStandard/Pci22.h>
+@@ -405,6 +406,129 @@ PlatformMiscInitialization (
+   }
+ }
+ 
++/**
++  Count the enabled processor Local APIC and x2APIC entries in the ACPI MADT
++  table placed in memory by the VMM.
++
++  @return  The number of enabled processors in the MADT, or 0 if no valid MADT
++           is found.
++**/
++STATIC
++UINT16
++GetAcpiMadtCpuCount (
++  VOID
++  )
++{
++  EFI_ACPI_2_0_ROOT_SYSTEM_DESCRIPTION_POINTER  *Rsdp;
++  EFI_ACPI_2_0_ROOT_SYSTEM_DESCRIPTION_POINTER  *Candidate;
++  EFI_ACPI_DESCRIPTION_HEADER                   *Xsdt;
++  UINTN                                         EntryCount;
++  UINTN                                         Index;
++  UINT64                                        *TablePtrs;
++  EFI_ACPI_DESCRIPTION_HEADER                   *Table;
++  UINT32                                        Offset;
++  UINT8                                         *Entry;
++  UINT8                                         EntryType;
++  UINT8                                         EntryLength;
++  UINT16                                        CpuCount;
++  UINTN                                         ScanAddress;
++
++  //
++  // Scan the ACPI RSDP window (0x000E0000..0x000FFFFF) on 16-byte boundaries
++  // for the 'RSD PTR ' signature written by crosvm before guest boot.
++  // TODO(b/221075887): remove manual RSDP scan once crosvm passes RSDP via PVH.
++  //
++  Rsdp = NULL;
++  for (ScanAddress = 0x000E0000;
++       ScanAddress <= 0x00100000 - sizeof (*Rsdp);
++       ScanAddress += 0x10)
++  {
++    Candidate = (EFI_ACPI_2_0_ROOT_SYSTEM_DESCRIPTION_POINTER *)ScanAddress;
++    if ((Candidate->Signature == EFI_ACPI_2_0_ROOT_SYSTEM_DESCRIPTION_POINTER_SIGNATURE) &&
++        (Candidate->Revision >= EFI_ACPI_2_0_ROOT_SYSTEM_DESCRIPTION_POINTER_REVISION) &&
++        (CalculateCheckSum8 (
++           (CONST UINT8 *)Candidate,
++           sizeof (EFI_ACPI_1_0_ROOT_SYSTEM_DESCRIPTION_POINTER)
++           ) == 0) &&
++        (Candidate->Length >= sizeof (*Candidate)) &&
++        (Candidate->Length <= 0x00100000 - ScanAddress) &&
++        (CalculateCheckSum8 ((CONST UINT8 *)Candidate, Candidate->Length) == 0))
++    {
++      Rsdp = Candidate;
++      break;
++    }
++  }
++
++  if ((Rsdp == NULL) || (Rsdp->XsdtAddress == 0)) {
++    return 0;
++  }
++
++  Xsdt = (EFI_ACPI_DESCRIPTION_HEADER *)(UINTN)Rsdp->XsdtAddress;
++  if ((Xsdt->Signature != EFI_ACPI_2_0_EXTENDED_SYSTEM_DESCRIPTION_TABLE_SIGNATURE) ||
++      (Xsdt->Length < sizeof (EFI_ACPI_DESCRIPTION_HEADER)) ||
++      (CalculateCheckSum8 ((CONST UINT8 *)Xsdt, Xsdt->Length) != 0))
++  {
++    return 0;
++  }
++
++  EntryCount = (Xsdt->Length - sizeof (EFI_ACPI_DESCRIPTION_HEADER)) / sizeof (UINT64);
++  TablePtrs  = (UINT64 *)(Xsdt + 1);
++
++  for (Index = 0; Index < EntryCount; Index++) {
++    Table = (EFI_ACPI_DESCRIPTION_HEADER *)(UINTN)ReadUnaligned64 (&TablePtrs[Index]);
++    if ((Table == NULL) ||
++        (Table->Signature != EFI_ACPI_6_4_MULTIPLE_APIC_DESCRIPTION_TABLE_SIGNATURE) ||
++        (Table->Length < sizeof (EFI_ACPI_6_4_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER)) ||
++        (CalculateCheckSum8 ((CONST UINT8 *)Table, Table->Length) != 0))
++    {
++      continue;
++    }
++
++    //
++    // Each MADT interrupt controller structure starts with a 2-byte header:
++    // [0] = Type, [1] = Length.
++    //
++    CpuCount = 0;
++    Offset   = sizeof (EFI_ACPI_6_4_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER);
++    while ((Table->Length - Offset) >= 2) {
++      Entry       = (UINT8 *)Table + Offset;
++      EntryType   = Entry[0];
++      EntryLength = Entry[1];
++      if ((EntryLength < 2) || (EntryLength > (Table->Length - Offset))) {
++        return 0;
++      }
++
++      if ((EntryType == EFI_ACPI_6_4_PROCESSOR_LOCAL_APIC) &&
++          (EntryLength >= sizeof (EFI_ACPI_6_4_PROCESSOR_LOCAL_APIC_STRUCTURE)))
++      {
++        if ((((EFI_ACPI_6_4_PROCESSOR_LOCAL_APIC_STRUCTURE *)Entry)->Flags &
++             EFI_ACPI_6_4_LOCAL_APIC_ENABLED) != 0)
++        {
++          CpuCount++;
++        }
++      } else if ((EntryType == EFI_ACPI_6_4_PROCESSOR_LOCAL_X2APIC) &&
++                 (EntryLength >= sizeof (EFI_ACPI_6_4_PROCESSOR_LOCAL_X2APIC_STRUCTURE)))
++      {
++        if ((((EFI_ACPI_6_4_PROCESSOR_LOCAL_X2APIC_STRUCTURE *)Entry)->Flags &
++             EFI_ACPI_6_4_LOCAL_APIC_ENABLED) != 0)
++        {
++          CpuCount++;
++        }
++      }
++
++      Offset += EntryLength;
++    }
++
++    if (Offset != Table->Length) {
++      return 0;
++    }
++
++    return CpuCount;
++  }
++
++  return 0;
++}
++
+ /**
+   Fetch the boot CPU count and the possible CPU count from QEMU, and expose
+   them to UefiCpuPkg modules.
+@@ -415,15 +539,24 @@ PlatformMaxCpuCountInitialization (
+   IN OUT EFI_HOB_PLATFORM_INFO  *PlatformInfoHob
+   )
+ {
+-  UINT16  BootCpuCount = 0;
+-  UINT32  MaxCpuCount;
++  UINT16   BootCpuCount;
++  UINT32   MaxCpuCount;
++  BOOLEAN  FwCfgAvailable;
+ 
+   //
+   // Try to fetch the boot CPU count.
+   //
+-  if (QemuFwCfgIsAvailable ()) {
++  FwCfgAvailable = QemuFwCfgIsAvailable ();
++  if (FwCfgAvailable) {
+     QemuFwCfgSelectItem (QemuFwCfgItemSmpCpuCount);
+     BootCpuCount = QemuFwCfgRead16 ();
++  } else {
++    //
++    // When QEMU fw_cfg is unavailable (such as under crosvm), read the exact
++    // boot CPU count from the ACPI MADT table so MpInitLib waits for all APs
++    // to check in during initial bringup even if host scheduling is delayed.
++    //
++    BootCpuCount = GetAcpiMadtCpuCount ();
+   }
+ 
+   if (BootCpuCount == 0) {
+@@ -435,6 +568,12 @@ PlatformMaxCpuCountInitialization (
+     //
+     DEBUG ((DEBUG_WARN, "%a: boot CPU count unavailable\n", __FUNCTION__));
+     MaxCpuCount = PlatformInfoHob->DefaultMaxCpuNumber;
++  } else if (!FwCfgAvailable) {
++    //
++    // crosvm does not implement QEMU's CPU hotplug registers, so the MADT boot
++    // CPU count is also the maximum CPU count.
++    //
++    MaxCpuCount = BootCpuCount;
+   } else {
+     //
+     // We will expose BootCpuCount to MpInitLib. MpInitLib will count APs up to
+diff --git a/UefiCpuPkg/Library/MpInitLib/MpLib.c b/UefiCpuPkg/Library/MpInitLib/MpLib.c
+index e5dc852..33b9cbf 100644
+--- a/UefiCpuPkg/Library/MpInitLib/MpLib.c
++++ b/UefiCpuPkg/Library/MpInitLib/MpLib.c
+@@ -1295,10 +1295,16 @@ WakeUpAP (
+           PcdGet32 (PcdCpuMaxLogicalProcessorNumber) - 1,
+           PcdGet32 (PcdCpuApInitTimeOutInMicroSeconds)
+           );
++      }
+ 
+-        while (CpuMpData->MpCpuExchangeInfo->NumApsExecuting != 0) {
+-          CpuPause ();
+-        }
++      //
++      // Wait for all executing APs (both APs finishing ApWakeupFunction()
++      // after incrementing FinishedCount and any APs still running after
++      // TimedWaitForApFinish() times out) to decrement NumApsExecuting before
++      // FreeResetVector() restores WakeupBuffer.
++      //
++      while (CpuMpData->MpCpuExchangeInfo->NumApsExecuting != 0) {
++        CpuPause ();
+       }
+     } else {
+       //
+-- 
+2.56.1.750.gf70dc682cf-goog
+
