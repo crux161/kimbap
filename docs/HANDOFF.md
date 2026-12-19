@@ -1,6 +1,6 @@
-# Kimbap handoff: KUMO first light on crosvm reached
+# Kimbap handoff: Phase 2 gate passed on the NUC
 
-Written 2026-12-19, updated the same day after KUMO first light. Read the [roadmap](../ROADMAP.md) for the architecture and the [README](../README.md) for exact build commands. This note covers what is true now, what we learned the hard way, and what remains of Phase 2.
+Written 2026-12-19, updated the same day after KUMO first light and the Phase 2 hardware gate. Read the [roadmap](../ROADMAP.md) for the architecture and the [README](../README.md) for exact build commands. This note covers what is true now, what we learned the hard way, and what remains of Phase 2.
 
 ## Where things stand
 
@@ -72,6 +72,17 @@ On one AMT cold boot of the NUC, jailed crosvm booted KUMO, with one carried pat
 
 Launch to Sora is 5.13 s, well inside the 30 s gate bound. 3.0 s of it is Nijigumo's unconditional "Press a key within 3s to pause" window (`prompt_pause` in `boot/niji-uefi/src/main.rs`). Firmware to the Nijigumo banner takes 0.78 s, and the kernel's self-checks take about 1.2 s.
 
+**Phase 2 hardware gate: PASS.** `scripts/timing/phase1.py nuc --phase 2 --runs 10` ran 10 AMT cold boots of the same image (`912b6d0a…`). All 10 reached Sora under the sandboxed crosvm, every crosvm stopped with status 0, and no run logged crosvm stderr.
+
+| Interval | p50 | p95 | max |
+| --- | --- | --- | --- |
+| Boot clock to `KIMBAP_KVM_READY` | 0.2474 s | 0.2819 s | 0.2819 s |
+| KUMO launch to Nijigumo banner | 0.7701 s | 0.7879 s | 0.7879 s |
+| KUMO launch to Sora serving (limit 30 s) | 5.1301 s | 5.1464 s | 5.1464 s |
+| Boot clock to Sora serving | 5.4826 s | 5.5281 s | 5.5281 s |
+
+The spread is about 20 ms over ten cold boots.
+
 **What was added**
 
 - `build/edk2-crosvm.lock`, `build/edk2-crosvm/` and `build/guest-firmware.sh` (`make fetch-guest-firmware`, `make guest-firmware`). The firmware is ChromiumOS `sys-firmware/edk2-ovmf-crosvm-202211-r9`, upstream `edk2-stable202211` with ten crosvm patches, from chromiumos-overlay `5eab307c`. The tarballs match that overlay's Manifest. It builds offline with Debian's GCC 14. The BaseTools host utilities need GCC 14's new errors relaxed, while the firmware itself builds unmodified. `SECURE_BOOT_ENABLE` is on, as in ChromiumOS, but no keys are enrolled, so Secure Boot is not enforced.
@@ -86,9 +97,9 @@ Launch to Sora is 5.13 s, well inside the 30 s gate bound. 3.0 s of it is Nijigu
 - A clean clone cannot build. Five vendored crates (`base64ct`, `cpufeatures`, `crypto-common`, `ruzstd`, `typenum`) list `Cargo.lock` in `.cargo-checksum.json`, but the files were never committed. The patch adds copies that match the recorded checksums. The workspace root `Cargo.lock` is not tracked either.
 - `cargo xtask x86-niji-smoke` still fails after the fix, because it expects `NIJIGUMO BOOTINFO Check     ABIv3` while the kernel prints `ABIv5` (since J971). The QEMU boot itself reaches Sora.
 
-## Next: the Phase 2 gate
+## Next: finishing Phase 2
 
-1. **Ten runs.** The roadmap gate is 10 of 10 boots reaching the Sora marker within 30 s. Teach `scripts/timing/phase1.py` (or a Phase 2 sibling) to require `KIMBAP_KUMO_READY` with label `sandboxed`, and to report launch to Nijigumo banner and launch to Sora. Then run the AMT lane with `--runs 10`. The current harness already serves Phase 2 images and saves their reports.
+1. **Ten runs: done** (above). A run passes the `--phase 2` gate when Phase 1 passes and the sandboxed KUMO launch reaches `KIMBAP_KUMO_READY` within 30 s. An unsandboxed retry that reaches Sora still fails the run.
 2. **Nested lane.** As for Phase 1, the amd64 Linux KVM runner has not been exercised.
 3. **Decide on KUMO's pause.** Removing or shortening the 3 s `prompt_pause` window, perhaps behind a `nijigumo.conf` option, is a KUMO change. It would bring launch to Sora near 2 s.
 4. **Land the KUMO fixes upstream,** then move the submodule pin and delete the carried patch.

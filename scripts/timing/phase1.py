@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect and summarize Phase 1 startup timings.
+"""Collect and summarize Phase 1 and Phase 2 startup timings.
 
 Every Kimbap boot prints CLOCK_BOOTTIME markers for /init, the KVM_RUN probe
 and the jailed crosvm launch. This tool gathers those transcripts from nested
@@ -9,6 +9,9 @@ reduces them to a CSV and a gate verdict.
 The gate metric is the boot-clock time of KIMBAP_KVM_READY. CLOCK_BOOTTIME
 starts during early kernel setup, so it excludes firmware and the kernel's
 decompression before timekeeping starts; the transcript cannot see those.
+
+With --phase 2 a run must also boot KUMO under the sandboxed crosvm to Sora's
+serving marker within PHASE2_LIMIT_SECONDS of its launch.
 """
 
 import argparse
@@ -29,16 +32,19 @@ from pathlib import Path
 
 GATE_RUNS = 10
 GATE_P95_SECONDS = 0.750
+PHASE2_LIMIT_SECONDS = 30.0
+NIJIGUMO_BANNER = "NIJIGUMO Boot Loader"
 FIELDS = [
     "run", "source", "init_ready", "kvm_ready", "init_to_kvm_ready", "crosvm_launch",
     "l2_ready", "crosvm_exit", "crosvm_status", "launch_to_l2", "launch_to_exit",
-    "crosvm_label", "ok", "failure",
+    "crosvm_label", "kumo_launch", "kumo_banner", "kumo_ready", "kumo_exit", "kumo_status",
+    "launch_to_banner", "launch_to_sora", "kumo_label", "ok", "failure",
 ]
 
 
-def parse(path):
+def parse(path, phase=1):
     """Reduce one serial transcript or uploaded report to a timing row."""
-    marks, failure = {}, ""
+    marks, failure, kumo_failure, banner = {}, "", "", None
     for raw in path.read_text(errors="replace").splitlines():
         fields = raw.replace("\r", "").split("\t")
         if fields[0] == "phase1":  # uploaded reports prefix the startup log
@@ -48,6 +54,15 @@ def parse(path):
             failure = "kvm: " + " ".join(fields[2:])
         if name == "KIMBAP_CROSVM_FAILED" and not failure:
             failure = "crosvm: " + " ".join(fields[2:])
+        if name == "KIMBAP_KUMO_FAILED" and not kumo_failure:
+            kumo_failure = "kumo: " + " ".join(fields[2:])
+        # The first Nijigumo banner of the sandboxed launch, the one the gate counts.
+        if (name == "KIMBAP_KUMO_SERIAL" and banner is None and len(fields) > 3
+                and fields[2] == "sandboxed" and NIJIGUMO_BANNER in fields[3]):
+            try:
+                banner = float(fields[1])
+            except ValueError:
+                pass
         if name.startswith("KIMBAP_") and len(fields) > 1 and name not in marks:
             try:
                 marks[name] = (float(fields[1]), fields[2:])
@@ -83,6 +98,28 @@ def parse(path):
     row["init_to_kvm_ready"] = interval(row["init_ready"], row["kvm_ready"])
     row["launch_to_l2"] = interval(row["crosvm_launch"], row["l2_ready"])
     row["launch_to_exit"] = interval(row["crosvm_launch"], row["crosvm_exit"])
+
+    kumo_ready = marks.get("KIMBAP_KUMO_READY")
+    kumo_exit = marks.get("KIMBAP_KUMO_EXIT")
+    row.update({
+        "kumo_launch": at("KIMBAP_KUMO_LAUNCH"),
+        "kumo_banner": banner,
+        "kumo_ready": at("KIMBAP_KUMO_READY"),
+        "kumo_exit": at("KIMBAP_KUMO_EXIT"),
+        "kumo_status": kumo_exit[1][1] if kumo_exit and len(kumo_exit[1]) > 1 else "",
+        "kumo_label": kumo_ready[1][0] if kumo_ready and kumo_ready[1] else "",
+    })
+    # KIMBAP_KUMO_LAUNCH's first occurrence is the sandboxed launch.
+    row["launch_to_banner"] = interval(row["kumo_launch"], banner)
+    row["launch_to_sora"] = interval(row["kumo_launch"], row["kumo_ready"])
+    if phase == 2 and row["ok"]:
+        sora = row["launch_to_sora"]
+        if row["kumo_label"] != "sandboxed":
+            row["ok"] = False
+            row["failure"] = kumo_failure or f"kumo ready label {row['kumo_label'] or 'missing'}"
+        elif sora is None or sora > PHASE2_LIMIT_SECONDS:
+            row["ok"] = False
+            row["failure"] = f"kumo launch to Sora {sora} s exceeds {PHASE2_LIMIT_SECONDS} s"
     return row
 
 
@@ -92,8 +129,8 @@ def percentile(values, fraction):
     return ordered[max(0, math.ceil(fraction * len(ordered)) - 1)]
 
 
-def summarize(paths, out):
-    rows = [parse(path) for path in paths]
+def summarize(paths, out, phase=1):
+    rows = [parse(path, phase) for path in paths]
     if not rows:
         sys.exit("No transcripts to summarize.")
     out.mkdir(parents=True, exist_ok=True)
@@ -104,7 +141,10 @@ def summarize(paths, out):
             writer.writerow({k: f"{v:.6f}" if isinstance(v, float) else v for k, v in row.items()})
 
     stats = {}
-    for key in ("init_ready", "kvm_ready", "init_to_kvm_ready", "launch_to_l2", "launch_to_exit"):
+    keys = ["init_ready", "kvm_ready", "init_to_kvm_ready", "launch_to_l2", "launch_to_exit"]
+    if phase == 2:
+        keys += ["launch_to_banner", "launch_to_sora", "kumo_ready"]
+    for key in keys:
         values = [row[key] for row in rows if row["ok"] and row[key] is not None]
         if values:
             stats[key] = {
@@ -114,6 +154,7 @@ def summarize(paths, out):
     passed = sum(row["ok"] for row in rows)
     p95 = stats.get("kvm_ready", {}).get("p95")
     gate = {
+        "phase": phase,
         "runs": len(rows),
         "passed": passed,
         "required_runs": GATE_RUNS,
@@ -121,6 +162,9 @@ def summarize(paths, out):
         "kvm_ready_p95_limit": GATE_P95_SECONDS,
         "pass": len(rows) >= GATE_RUNS and passed == len(rows) and p95 is not None and p95 <= GATE_P95_SECONDS,
     }
+    if phase == 2:
+        gate["launch_to_sora_limit"] = PHASE2_LIMIT_SECONDS
+        gate["launch_to_sora_max"] = stats.get("launch_to_sora", {}).get("max")
     summary = {"gate": gate, "stats": stats, "failures": {r["run"]: r["failure"] for r in rows if not r["ok"]}}
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 
@@ -130,7 +174,8 @@ def summarize(paths, out):
     for run, reason in summary["failures"].items():
         print(f"FAILED {run}: {reason}")
     verdict = "PASS" if gate["pass"] else "FAIL"
-    print(f"Gate {verdict}: {passed}/{len(rows)} runs reached sandboxed crosvm (need {GATE_RUNS}/{GATE_RUNS}); "
+    reached = "Sora under sandboxed crosvm" if phase == 2 else "sandboxed crosvm"
+    print(f"Phase {phase} gate {verdict}: {passed}/{len(rows)} runs reached {reached} (need {GATE_RUNS}/{GATE_RUNS}); "
           f"KVM_READY p95 {p95 if p95 is None else f'{p95:.6f}'} s (limit {GATE_P95_SECONDS} s)")
     print(f"Raw timings: {out / 'timings.csv'}  Summary: {out / 'summary.json'}")
     return gate["pass"]
@@ -160,7 +205,7 @@ def run_qemu(args):
         print(f"run {index:02d}: exit {result.returncode}", flush=True)
     write_manifest(out, lane="qemu", command=command, runs=args.runs, started=started, finished=time.time(),
                    inputs={name: sha256(args.images / name) for name in ("bzImage", "init.cpio")})
-    return summarize(sorted((out / "runs").glob("run-*.log")), out)
+    return summarize(sorted((out / "runs").glob("run-*.log")), out, args.phase)
 
 
 def amt_session(args):
@@ -261,7 +306,7 @@ def run_nuc(args):
                    started=started, finished=time.time(), cycles=cycles, reports=state["received"])
     if not state["received"]:
         sys.exit("No reports arrived.")
-    return summarize(sorted(reports.glob("run-*.log")), out)
+    return summarize(sorted(reports.glob("run-*.log")), out, args.phase)
 
 
 def main():
@@ -297,10 +342,14 @@ def main():
     nuc.add_argument("--settle", type=float, default=5)
     nuc.add_argument("--out", type=Path, required=True)
 
+    for command in (summary, qemu, nuc):
+        command.add_argument("--phase", type=int, choices=(1, 2), default=1,
+                             help="2 also requires KUMO to reach Sora under sandboxed crosvm")
+
     args = parser.parse_args()
     if args.command == "summarize":
         paths = [p for path in args.paths for p in (sorted(path.glob("*.log")) if path.is_dir() else [path])]
-        passed = summarize(paths, args.out)
+        passed = summarize(paths, args.out, args.phase)
     elif args.command == "qemu":
         passed = run_qemu(args)
     elif args.command == "amt-check":

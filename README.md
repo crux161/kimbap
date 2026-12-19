@@ -88,4 +88,4 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kimbap-builder m
 docker run --rm --network=none --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kimbap-builder make guest-firmware kumo-esp
 ```
 
-Set `KUMO_ESP=/workspace/out/kumo-esp.img` when building an image (with `GUEST_FIRMWARE` if the firmware lives elsewhere) to stage the ESP and firmware under `/lib/kimbap`. Without `KUMO_ESP` the host image is unchanged from Phase 1. The NUC lane of `scripts/timing/phase1.py` serves such an image unchanged, and its reports carry the KUMO markers.
+Set `KUMO_ESP=/workspace/out/kumo-esp.img` when building an image (with `GUEST_FIRMWARE` if the firmware lives elsewhere) to stage the ESP and firmware under `/lib/kimbap`. Without `KUMO_ESP` the host image is unchanged from Phase 1. Pass `--phase 2` to `scripts/timing/phase1.py` (`summarize`, `qemu`, or `nuc`) to gate on KUMO as well. A run then also needs the sandboxed launch to reach `KIMBAP_KUMO_READY` within 30 s, and the CSV adds launch to Nijigumo banner and launch to Sora.
