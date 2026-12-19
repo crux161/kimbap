@@ -15,6 +15,10 @@ if [ -d /sys/firmware/efi ]; then
 fi
 
 case " $cmdline " in
+    *" kimbap.discover=1 "*) /bin/kimbap-discover ;;
+esac
+
+case " $cmdline " in
     *" kimbap.smoke=1 "*)
         exec /bin/busybox poweroff -f
         ;;

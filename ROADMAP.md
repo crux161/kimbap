@@ -64,6 +64,7 @@ Record each gate with input hashes, exact commands, hardware and firmware IDs, C
 
 - Pin upstream Linux, BusyBox, crosvm and Minijail, both EDK2 firmware builds, KUMO and its Rust toolchain, QEMU, and build tools. Use a digest-pinned build environment and a hash-verified source cache with an offline rebuild mode.
 - Implement the common baseline plus broad amd64 genkernel and a starter NUC7i5DNHE machine recipe. Merge each with `scripts/kconfig/merge_config.sh`, derive the result with `allnoconfig` and `olddefconfig`, verify resolved values, and emit `bzImage`, `vmlinux` and the matching modules. Generate `init.cpio` in `newc` format with sorted entries, normalized ownership and mtimes, fixed modes, and deterministic archive and compression settings. Fix `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_USER`, `KBUILD_BUILD_HOST`, `KBUILD_BUILD_VERSION`, and `SOURCE_DATE_EPOCH`. Normalize source/build paths in debug info. [Linux reproducible builds](https://docs.kernel.org/kbuild/reproducible-builds.html)
+- Boot a removable-media discovery EFI executable with the genkernel and embedded initramfs. Capture the NUC's PCI/USB modaliases, loaded modules, CPU virtualization capability, and firmware loader records before generating the install fragment against that boot's module catalog. Mirror the capture to the AMT SOL UART when present. Keep the base and recovery hardware requirements independent of the attached device inventory. [Phase 0 discovery instructions](README.md#nuc7i5dnhe-first-boot-discovery)
 - Enable and check nesting on L0 (`kvm_intel` or `kvm_amd`, `nested=Y` or `1`). Preflight `/dev/kvm` and CPU VMX/SVM exposure in L1. Stage a separate UEFI runner using matching QEMU OVMF CODE and per-run writable VARS files for the outer Linux EFI boot path. Preserve the upstream KUMO smoke as an independent L2 firmware reference. [Nested x86 KVM](https://docs.kernel.org/virt/kvm/x86/running-nested-guests.html) · [QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html)
 
 L0 → L1 direct-kernel invocation for the nested Linux development lane, with disposable run state and no physical devices assigned:
@@ -79,7 +80,7 @@ Record a versioned Q35 machine type for regression runs. The power-cycle test ru
 
 **Artifacts produced** Input lockfile, kernel fragments, build and runner scripts, `bzImage`, `init.cpio`, `vmlinux`, resolved `.config`, and SHA-256 manifest.
 
-**Exit gate** Two offline clean builds from different working directories produce identical SHA-256 hashes for `bzImage` and `init.cpio`. The amd64 runner launches L1 with KVM in 3 of 3 starts and reaches the `/init` marker over serial. An unavailable accelerator produces a failing preflight with a diagnosis.
+**Exit gate** Two offline clean builds from different working directories produce identical SHA-256 hashes for `bzImage` and `init.cpio`. The amd64 runner launches L1 with KVM in 3 of 3 starts and reaches the `/init` marker over serial. An unavailable accelerator produces a failing preflight with a diagnosis. An actual NUC discovery capture generates a machine fragment that passes strict Kconfig resolution and preserves the USB hotplug settings from the base.
 
 ### Phase 1 — Minimal Linux hypervisor host
 

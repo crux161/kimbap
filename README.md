@@ -15,7 +15,23 @@ docker run --rm --network=none --user "$(id -u):$(id -g)" \
 
 The broad genkernel is the default. Use `make PROFILE=nuc7i5dnhe config` in the container to resolve the starter install recipe, or `make PROFILE=nuc7i5dnhe image` to build it. Set `MACHINE_CONFIG` to a recipe mounted inside the container to supply your own. A separate `OUT` is required when a profile's recipe changes. Kbuild uses ccache for incremental work. For an independent rebuild, set `USE_CCACHE=0`, `CACHE=/workspace/out/cache`, and a fresh absolute `OUT`.
 
-Each profile emits `bzImage`, `init.cpio`, `vmlinux`, `kernel.config`, and `SHA256SUMS` under `out/<profile>/`. The Phase 0 archive stages kernel-matched modules and provides a serial shell. The checked-in NUC fragment is a starting point for physical discovery. Firmware collection, install pruning, signed UKI generation, and slot promotion are later milestones.
+Each profile emits `bzImage`, `init.cpio`, `vmlinux`, `kernel.config`, and `SHA256SUMS` under `out/<profile>/`. The Phase 0 archive stages kernel-matched modules and provides a serial shell. The checked-in NUC fragment is a starting point for physical discovery. Install pruning, signed UKI generation, and slot promotion are later milestones.
+
+## NUC7i5DNHE first-boot discovery
+
+In the offline Linux builder, run `make discovery-efi` with the genkernel profile. Use a fresh `OUT` if an earlier recipe already occupies the build tree. Copy the resulting `out/genkernel/discovery.efi` to `EFI/BOOT/BOOTX64.EFI` on a temporary FAT32 UEFI boot drive. The Phase 0 executable is unsigned and needs a firmware boot mode that accepts unsigned EFI applications. Use the NUC's one-time firmware boot menu to select the drive. The discovery initramfs probes hardware and writes the report in RAM at `/run/kimbap-discovery.log`. It leaves internal disks unmounted.
+
+For remote capture, open the existing authenticated SOL session before boot and stop the viewer after `KIMBAP_DISCOVERY_END`. The KUMO SOL client prompts for AMT credentials when needed. Its `--probe` option checks reachability and the authentication challenge. The Linux initramfs mirrors the discovery transcript when the Intel PCI SOL UART at `00:16.3` has a tty device. With HDMI and USB input, the local shell can rerun `/bin/kimbap-discover` after attaching optional devices, or use `/bin/busybox mount`, `cp`, and `umount` to copy `/run/kimbap-discovery.log` to a temporary writable drive. [KUMO SOL setup](vendor/kumo/README.md#netbooting-hardware)
+
+```sh
+python3 vendor/kumo/scripts/amt-sol.py --log out/nuc-discovery.log <NUC-AMT-address>
+python3 scripts/discovery/recipe.py out/nuc-discovery.log \
+  --initramfs out/genkernel/init.cpio --output out/discovery
+```
+
+The generator requires a complete Linux capture for the NUC and the matching genkernel initramfs. It resolves device aliases using that image's module catalog, retains SATA/NVMe and SOL for recovery, and reports firmware loads and failures in `inventory.json`. USB HID, storage, and CDC-ECM stay in the shared base even if their devices were absent during discovery. Review the report, including devices with no catalog matches. Resolve the resulting `machine-hardware.config` with `make PROFILE=nuc7i5dnhe MACHINE_CONFIG=/workspace/out/discovery/machine-hardware.config OUT=/workspace/out/nuc-discovered config` in the offline Linux builder.
+
+For an optional wired capture, build `discovery-efi` with `DISCOVERY_UPLOAD_URL`, `DISCOVERY_CLIENT_IPV4`, and `DISCOVERY_NETMASK` in the builder environment. Use the NUC's reserved address and a receiver on the same subnet. The EFI image POSTs the capture to that URL through the onboard `e1000e` interface after inventory collection.
 
 ## Boot smoke
 

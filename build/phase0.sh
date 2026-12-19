@@ -35,8 +35,8 @@ case "${1:-}" in
         done < "$root/build/sources.lock"
         exit 0
         ;;
-    config|image) action=$1 ;;
-    *) fail "Usage: $0 fetch|config|image" ;;
+    config|image|discovery-efi) action=$1 ;;
+    *) fail "Usage: $0 fetch|config|image|discovery-efi" ;;
 esac
 
 [ "$(uname -s)" = Linux ] || fail "Run $action in the Linux builder (see README.md)."
@@ -47,6 +47,8 @@ case "$profile" in
         hardware=${MACHINE_CONFIG:-"$root/host/kernel/configs/nuc7i5dnhe/machine-hardware.config"} ;;
     *) fail "Unknown PROFILE: $profile (expected genkernel or nuc7i5dnhe)" ;;
 esac
+[ "$action" != discovery-efi ] || [ "$profile" = genkernel ] ||
+    fail "The discovery EFI executable requires PROFILE=genkernel."
 hardware=$(realpath -e "$hardware")
 mkdir -p "$out" "$cache"
 out=$(realpath "$out")
@@ -87,7 +89,7 @@ while read -r digest archive url; do
     case "$archive" in
         linux-*.tar.xz) source="$work/${archive%.tar.xz}" ;;
         busybox-*.tar.bz2)
-            [ "$action" = image ] || continue
+            [ "$action" != config ] || continue
             busybox="$work/${archive%.tar.bz2}"
             ;;
         *) continue ;;
@@ -134,14 +136,20 @@ build_busybox() {
 }
 build_busybox allnoconfig
 "$source/scripts/config" --file "$busybox/.config" \
-    --enable STATIC --enable ASH --enable ASH_ECHO --enable ASH_TEST --enable SH_IS_ASH \
+    --enable STATIC --enable ASH --enable ASH_ECHO --enable ASH_PRINTF --enable ASH_TEST --enable SH_IS_ASH \
     --enable MOUNT --enable POWEROFF \
     --enable REBOOT --enable CAT --enable LS --enable DMESG --enable MODPROBE --enable LSMOD \
-    --enable INSMOD --enable RMMOD
+    --enable INSMOD --enable RMMOD --enable FEATURE_MODUTILS_ALIAS --enable FEATURE_MODUTILS_SYMBOLS \
+    --enable CP --enable GREP --enable READLINK --enable FEATURE_READLINK_FOLLOW \
+    --enable SLEEP --enable STTY --enable SYNC --enable TIMEOUT --enable UMOUNT --enable UNAME \
+    --enable IFCONFIG --enable LONG_OPTS --enable WGET --enable FEATURE_WGET_LONG_OPTIONS \
+    --set-str DEFAULT_MODULES_DIR /lib/modules --set-str DEFAULT_DEPMOD_FILE modules.dep
 if ! yes '' | build_busybox oldconfig > "$work/busybox-config.log" 2>&1; then
     cat "$work/busybox-config.log" >&2
     exit 1
 fi
+grep -qx 'CONFIG_FEATURE_WGET_LONG_OPTIONS=y' "$busybox/.config" ||
+    fail "BusyBox must support wget --post-file for discovery uploads"
 build_busybox -j"$jobs" busybox
 
 stage=$(mktemp -d "$work/stage.XXXXXX")
@@ -156,8 +164,11 @@ dir /dev 0755 0 0
 nod /dev/console 0600 0 0 c 5 1
 dir /proc 0555 0 0
 dir /sys 0555 0 0
+dir /run 0755 0 0
+dir /mnt 0755 0 0
 file /init $root/host/initramfs/init 0755 0 0
 file /bin/busybox $busybox/busybox 0755 0 0
+file /bin/kimbap-discover $root/host/initramfs/discover 0755 0 0
 EOF
 python3 - "$stage" >> "$stage/initramfs.list" <<'PY'
 import sys
@@ -186,4 +197,42 @@ mkdir -p "$artifacts"
 for artifact in bzImage init.cpio vmlinux kernel.config SHA256SUMS; do
     mv "$stage/$artifact" "$artifacts/$artifact"
 done
+
+if [ "$action" = discovery-efi ]; then
+    object="$work/linux-efi-obj"
+    mkdir -p "$object"
+    cp "$artifacts/kernel.config" "$object/.config"
+    discovery_cmdline='kimbap.discover=1 firmware_class.dyndbg=+p'
+    if [ -n "${DISCOVERY_UPLOAD_URL:-}" ]; then
+        upload_args=$(python3 - "$DISCOVERY_UPLOAD_URL" "${DISCOVERY_CLIENT_IPV4:-}" "${DISCOVERY_NETMASK:-}" <<'PY'
+import ipaddress
+import re
+import sys
+from urllib.parse import urlsplit
+
+url, client, mask = sys.argv[1:]
+try:
+    server = urlsplit(url)
+    if not re.fullmatch(r"http://[0-9.]+:[0-9]+/[a-zA-Z0-9/._-]+", url) or not server.port:
+        raise ValueError("expected HTTP receiver with explicit IPv4 address and port")
+    subnet = ipaddress.IPv4Network(f"{client}/{mask}", strict=False)
+    if ipaddress.IPv4Address(server.hostname) not in subnet:
+        raise ValueError("client address and upload receiver must be on the same subnet")
+except ValueError as error:
+    sys.exit(f"Invalid discovery upload settings: {error}")
+print(f"kimbap.upload={url} kimbap.client_ipv4={client} kimbap.netmask={subnet.netmask}")
+PY
+)
+        discovery_cmdline="$discovery_cmdline $upload_args"
+    fi
+    "$source/scripts/config" --file "$object/.config" \
+        --set-str INITRAMFS_SOURCE "$artifacts/init.cpio" \
+        --enable CMDLINE_BOOL \
+        --set-str CMDLINE "$discovery_cmdline"
+    kbuild olddefconfig
+    kbuild -j"$jobs" bzImage
+    install -m 0644 "$object/arch/x86/boot/bzImage" "$stage/discovery.efi"
+    (cd "$stage" && sha256sum discovery.efi > discovery.efi.sha256)
+    mv "$stage/discovery.efi" "$stage/discovery.efi.sha256" "$artifacts/"
+fi
 printf 'Artifacts: %s\n' "$artifacts"

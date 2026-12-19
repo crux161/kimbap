@@ -1,0 +1,120 @@
+#!/bin/busybox sh
+set -eu
+bb=/bin/busybox
+tab=$(printf '\t')
+capture=/run/kimbap-discovery.log
+: > "$capture"
+
+emit() {
+    printf '%s\n' "$*"
+    printf '%s\n' "$*" >> "$capture"
+    if [ -n "$sol" ]; then
+        "$bb" timeout 2 "$bb" sh -c 'printf "%s\r\n" "$1" > "$2"' sh "$*" "$sol" || sol=
+    fi
+}
+
+# The NUC's Intel AMT SOL UART is the PCI KT function documented by KUMO.
+sol=
+for port in /sys/class/tty/ttyS*; do
+    [ -d "$port" ] || continue
+    case "$("$bb" readlink -f "$port")" in
+        *:00:16.3/*) ;;
+        *) continue ;;
+    esac
+    uart=${port##*/}
+    case " $("$bb" cat /sys/class/tty/console/active) " in
+        *" $uart "*) break ;; # /dev/console already writes to SOL.
+    esac
+    if "$bb" timeout 2 "$bb" stty -F "/dev/$uart" 115200 cs8 -cstopb -parenb clocal -crtscts -ixon -ixoff; then
+        sol="/dev/$uart"
+    fi
+    break
+done
+
+emit KIMBAP_DISCOVERY_PROBING
+if [ -w /proc/dynamic_debug/control ]; then
+    printf '%s\n' 'file drivers/base/firmware_loader/main.c +p' > /proc/dynamic_debug/control
+fi
+# Try modaliases on present PCI and USB devices, then repeat so a newly
+# initialized controller can contribute devices. No disk mounts are needed.
+for pass in 1 2; do
+    for file in /sys/bus/pci/devices/*/modalias /sys/bus/usb/devices/*/modalias; do
+        [ -r "$file" ] || continue
+        read -r alias < "$file" || continue
+        "$bb" timeout 5 "$bb" modprobe "$alias" >/dev/null 2>&1 || :
+    done
+    "$bb" sleep 1
+done
+
+emit "KIMBAP_DISCOVERY_BEGIN${tab}1"
+emit "kernel${tab}$("$bb" uname -r)"
+for field in sys_vendor product_name board_name bios_version; do
+    if [ -r "/sys/class/dmi/id/$field" ]; then
+        read -r value < "/sys/class/dmi/id/$field"
+        emit "dmi${tab}$field${tab}$value"
+    fi
+done
+vendor=unknown
+virtualization=none
+while IFS=: read -r key value; do
+    case "$key" in
+        vendor_id*) vendor=${value# } ;;
+        flags*)
+            case " $value " in
+                *" vmx "*) virtualization=vmx ;;
+                *" svm "*) virtualization=svm ;;
+            esac
+            break
+            ;;
+    esac
+done < /proc/cpuinfo
+emit "cpu${tab}$vendor${tab}$virtualization"
+
+for bus in pci usb; do
+    for file in /sys/bus/"$bus"/devices/*/modalias; do
+        [ -r "$file" ] || continue
+        read -r alias < "$file" || continue
+        device=${file%/modalias}
+        module=$("$bb" readlink "$device/driver/module") || module=-
+        emit "device${tab}$bus${tab}${device##*/}${tab}$alias${tab}${module##*/}"
+    done
+done
+while read -r module _; do
+    emit "module${tab}$module"
+done < /proc/modules
+
+# Keep raw firmware-loader messages for offline classification. Exclude the
+# unrelated kernel log so the capture can be shared without it.
+"$bb" dmesg | "$bb" grep -E 'Direct firmware load for |Loading firmware from |direct-loading |firmware: requesting ' |
+    while IFS= read -r line; do
+        emit "firmware${tab}$line"
+    done
+emit KIMBAP_DISCOVERY_END
+emit "Discovery capture saved to $capture"
+
+read -r cmdline < /proc/cmdline
+case " $cmdline " in
+    *" kimbap.upload=http://"*)
+        upload=${cmdline#*kimbap.upload=}
+        upload=${upload%% *}
+        ip=${cmdline#*kimbap.client_ipv4=}
+        ip=${ip%% *}
+        mask=${cmdline#*kimbap.netmask=}
+        mask=${mask%% *}
+        for nic in /sys/class/net/*; do
+            case "$("$bb" readlink "$nic/device/driver")" in
+                */e1000e) ;;
+                *) continue ;;
+            esac
+            iface=${nic##*/}
+            if "$bb" ifconfig "$iface" "$ip" netmask "$mask" up &&
+                "$bb" sleep 2 &&
+                "$bb" timeout 8 "$bb" wget -q -O /dev/null --post-file "$capture" "$upload"; then
+                emit "KIMBAP_DISCOVERY_UPLOAD_OK"
+            else
+                emit "KIMBAP_DISCOVERY_UPLOAD_FAILED"
+            fi
+            break
+        done
+        ;;
+esac
