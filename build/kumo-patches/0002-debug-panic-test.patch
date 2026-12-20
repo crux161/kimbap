@@ -1,0 +1,46 @@
+Kimbap debug lane: a controlled x86 kernel panic (apply after 0001).
+
+When Nijigumo's boot command line carries the word kumo.panic_test
+(nijigumo.conf: options = kumo.panic_test), the x86 kernel panics right after
+COM1 is live, so scripts/debug/kumo-debug.py can prove panic capture and
+symbolization. Without the word, nothing changes.
+
+diff --git a/kernel/src/lib.rs b/kernel/src/lib.rs
+index 179be357..8e3865c0 100644
+--- a/kernel/src/lib.rs
++++ b/kernel/src/lib.rs
+@@ -1829,6 +1829,22 @@ pub fn x86_first_light_bootinfo(boot: *const BootInfo, kernel_stack_top: u64) ->
+     x86_bring_up(X86Entry::Nijigumo { boot }, kernel_stack_top)
+ }
+ 
++/// Whether Nijigumo's boot command line carries `wanted` as a whole word. The line sits in the
++/// loader's pool, still identity-mapped; bounded and read byte-wise as the console-level copy is.
++#[cfg(all(target_os = "none", target_arch = "x86_64"))]
++fn x86_cmdline_has_word(boot: &BootInfo, wanted: &[u8]) -> bool {
++    if boot.cmdline.ptr == 0 || !(1..=kumo_abi::boot::CMDLINE_MAX as u64).contains(&boot.cmdline.len) {
++        return false;
++    }
++    let mut line = [0u8; kumo_abi::boot::CMDLINE_MAX];
++    let len = boot.cmdline.len as usize;
++    for (i, slot) in line.iter_mut().take(len).enumerate() {
++        // SAFETY: the loader wrote `len` bytes there, bounded above.
++        *slot = unsafe { core::ptr::read_volatile((boot.cmdline.ptr as *const u8).add(i)) };
++    }
++    line[..len].split(|b| b.is_ascii_whitespace()).any(|word| word == wanted)
++}
++
+ /// Resolve Nijigumo's BootInfo before any field is trusted. The firmware identity map is still
+ /// live, so the struct, its region slice and the initrd are readable wherever UEFI put them.
+ #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+@@ -2005,6 +2021,11 @@ fn x86_bring_up(entry: X86Entry, kernel_stack_top: u64) -> ! {
+         }
+     );
+     klog!("CPU MODE: long mode (64-bit), paging on, serial COM1 live\n");
++    // Kimbap debug lane: a controlled panic once COM1 is live, only when the boot command line
++    // carries `kumo.panic_test`, so the panic capture and symbolization path can be proven.
++    if loader.is_some_and(|boot| x86_cmdline_has_word(boot, b"kumo.panic_test")) {
++        panic!("controlled panic requested by kumo.panic_test");
++    }
+     match serial_mirror {
+         Some(uart) => klog!(
+             "SERIAL MIRROR      Check     PCI 00:{:02x}.{} {:04x}:{:04x} {}  io {:#06x}  cmd {:#06x} -> {:#06x}   OK\n",

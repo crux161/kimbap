@@ -8,7 +8,7 @@ KUMO_STAGED ?= vendor/kumo/build/images/generic-uefi-x86_64
 KUMO_ESP_IMAGE ?= $(CURDIR)/out/kumo-esp.img
 export OUT CACHE PROFILE MACHINE_CONFIG JOBS GUEST_FIRMWARE
 
-.PHONY: all fetch fetch-crosvm fetch-nuc-firmware fetch-guest-firmware guest-firmware kumo-esp config image \
+.PHONY: all fetch fetch-crosvm fetch-nuc-firmware fetch-guest-firmware guest-firmware kumo-esp kumo-debug config image \
 	discovery-efi nuc-verify-efi run smoke
 all: image
 
@@ -27,6 +27,10 @@ guest-firmware:
 # Package KUMO's staged ESP (cargo xtask image in vendor/kumo) as a GPT disk image.
 kumo-esp:
 	python3 build/kumo-esp.py "$(KUMO_STAGED)" "$(KUMO_ESP_IMAGE)"
+
+# GDB at KUMO's kernel entry and a symbolized controlled panic, under QEMU in the builder.
+kumo-debug:
+	python3 scripts/debug/kumo-debug.py --staged "$(KUMO_STAGED)"
 
 run smoke:
 	python3 scripts/qemu/host.py $@ --images "$(OUT)/$(PROFILE)"

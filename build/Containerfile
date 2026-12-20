@@ -45,4 +45,10 @@ RUN set -eu; \
     cd /; rm -rf /tmp/rust; \
     rustc --version; cargo --version
 
+# Phase 2 debug lane (scripts/debug/kumo-debug.py): QEMU with OVMF behind its GDB stub.
+# A separate layer, so adding it reuses the cached toolchain layers above.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gdb-multiarch ovmf qemu-system-x86 \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /workspace

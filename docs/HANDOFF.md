@@ -1,6 +1,6 @@
 # Kimbap handoff: Phase 2 gate passed on the NUC
 
-Written 2026-12-19, updated the same day after KUMO first light and the Phase 2 hardware gate. Read the [roadmap](../ROADMAP.md) for the architecture and the [README](../README.md) for exact build commands. This note covers what is true now, what we learned the hard way, and what remains of Phase 2.
+Written 2026-12-19, updated the same day after KUMO first light, the Phase 2 hardware gate, and the GDB and panic debug lane. Read the [roadmap](../ROADMAP.md) for the architecture and the [README](../README.md) for exact build commands. This note covers what is true now, what we learned the hard way, and what remains of Phase 2.
 
 ## Where things stand
 
@@ -55,6 +55,7 @@ Each of these cost a NUC boot to find. Keep the fixes.
 7. **Debian's Rust is too old.** trixie has rustc 1.85, and crosvm pins 1.88. Arm64 builders cross-compile, with `clang-19` linking build scripts on the host side.
 8. **Probe success does not prove VMM readiness.** The probe uses no IRQ chip, Unix sockets, or jail. Every crosvm failure above came after a clean `KIMBAP_KVM_READY`.
 9. **Static glibc and `dlsym` inside jails.** `getrandom` 0.3 resolves glibc's `getrandom` with `dlsym`. In the static crosvm this runs glibc's static-dlopen code inside the jailed virtio-rng process, whose seccomp policy kills it with SIGSYS the first time the guest asks for entropy. Here that was Nijigumo's `EFI_RNG_PROTOCOL` seed read. The build passes `--cfg getrandom_backend="linux_raw"`, so the crate makes the plain `getrandom` syscall. Expect the same class of failure from any other device that reaches libc through `dlsym`. The kernel has no audit support, so a seccomp kill shows only as `killed by signal 31` in crosvm's stderr, without the syscall number.
+10. **KUMO's console level.** Build KUMO with `KUMO_CONSOLE_LOGLEVEL=7`, as `cargo xtask x86-niji-smoke` does. At the default level the kernel checks and Sora's serving marker never reach COM1. The guest still boots, but `KIMBAP_KUMO_READY` never fires and every run times out.
 
 ## KUMO first light (Phase 2)
 
@@ -91,6 +92,13 @@ The spread is about 20 ms over ten cold boots.
 - `launch_kumo` in `host/initramfs/startup`, staged when the image is built with `KUMO_ESP`.
 - The builder image gained `gcc`, `g++`, `nasm`, `acpica-tools`, `uuid-dev` and `mtools`.
 
+**Debug lane: PASS.** `make kumo-debug` (`scripts/debug/kumo-debug.py`) runs in the builder under QEMU with OVMF and `gdb-multiarch`, about 9 s for both parts.
+
+- *Entry.* GDB stops at `_start_bootinfo` (`0x10012a9`, the ELF entry). `rdi` is `0x42876018`, a v5 `BootInfo` with flags `0x39`, 131 memory regions, and the kernel at `0x1000000+0x90dd30`.
+- *Controlled panic.* `kumo.panic_test` on the boot line (carried patch `0002`) panics the x86 kernel once COM1 is live. GDB stops in `core::panicking::panic_fmt`, and the caller `0x100b0c4` symbolizes to `kernel::x86_bring_up`. That matches the transcript's `TOWER: KERNEL PANIC: panicked at kernel/src/lib.rs:2027:9`. The bundle is `out/kumo-debug/panic/panic.txt`.
+
+The roadmap's GDB and panic exit-gate item is met under QEMU. A crosvm equivalent (`crosvm run --gdb`) is not wired up. The x86 panic handler prints no return addresses (only the aarch64 one does), so symbolization relies on the GDB stop.
+
 **Upstream KUMO issues found** (both carried in the patch, and worth fixing in KUMO itself)
 
 - The x86 lane had rotted. J975 (`5dbce79b`) added a process-koid query to every native program's startup, so the hello self-check sees 5 syscalls. `kernel/src/lib.rs` still demanded 4, and halted before Sora on every x86 boot.
@@ -100,9 +108,9 @@ The spread is about 20 ms over ten cold boots.
 ## Next: finishing Phase 2
 
 1. **Ten runs: done** (above). A run passes the `--phase 2` gate when Phase 1 passes and the sandboxed KUMO launch reaches `KIMBAP_KUMO_READY` within 30 s. An unsandboxed retry that reaches Sora still fails the run.
-2. **Nested lane.** As for Phase 1, the amd64 Linux KVM runner has not been exercised.
+2. **Nested lane.** As for Phase 1, the amd64 Linux KVM runner has not been exercised. It needs an amd64 Linux machine with nested KVM, since development runs on an Apple-silicon Mac and the NUC runs only the appliance.
 3. **Decide on KUMO's pause.** Removing or shortening the 3 s `prompt_pause` window, perhaps behind a `nijigumo.conf` option, is a KUMO change. It would bring launch to Sora near 2 s.
-4. **Land the KUMO fixes upstream,** then move the submodule pin and delete the carried patch.
+4. **Land the KUMO fixes upstream,** then move the submodule pin and delete `0001`. That includes the stale `ABIv3` expectation in `xtask x86-niji-smoke`. Whether `0002`'s panic trigger belongs upstream (perhaps alongside an x86 return-address dump like aarch64's) is KUMO's call.
 5. **Secure Boot and VARS.** The ChromiumOS reference VM enrolls keys into the VARS template with `virt-fw-vars`. Kimbap copies the empty template per run. Decide whether KUMO should boot under enforced Secure Boot before signing Nijigumo.
 6. **Size.** The NUC image is 17.9 MB, up from 14.96 MB in Phase 1. The bzImage compresses the embedded ESP (5.3 MB of payload, including both `initrd.img` and `initrd.img.zst`) and the 4 MiB firmware. Dropping the uncompressed initrd from the ESP is a KUMO image-plan question.
 

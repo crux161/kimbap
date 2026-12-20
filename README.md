@@ -78,14 +78,21 @@ The host can boot KUMO from its ESP under crosvm's guest UEFI firmware. `KIMBAP_
 
 The firmware is ChromiumOS's crosvm build of OVMF: upstream `edk2-stable202211` and ten crosvm patches, pinned in [the firmware lockfile](build/edk2-crosvm.lock) with the patches under `build/edk2-crosvm/`. `make fetch-guest-firmware` needs network access. `make guest-firmware` runs offline in the builder and writes `CROSVM_CODE.fd`, `CROSVM_VARS.fd`, and `SHA256SUMS` to `out/guest-firmware`.
 
-KUMO needs one carried patch at the pinned commit (see the patch header in `build/kumo-patches/`). Build its amd64 image with the KUMO toolchain on the development machine, then package the staged ESP in the builder. `kumo-esp.py` writes a GPT disk with fixed GUIDs, volume ID, file order, and timestamps, so the same staged tree gives the same image.
+KUMO carries two patches at the pinned commit (see their headers in `build/kumo-patches/`): `0001` is needed for x86 first light, and `0002` adds a debug-only panic trigger that does nothing unless asked. Build KUMO's amd64 image with the KUMO toolchain on the development machine, at console level 7. At KUMO's default level the kernel checks and Sora's serving marker stay off COM1, so a default build never reports `KIMBAP_KUMO_READY`. Then package the staged ESP in the builder. `kumo-esp.py` writes a GPT disk with fixed GUIDs, volume ID, file order, and timestamps, so the same staged tree gives the same image.
 
 ```sh
 git submodule update --init vendor/kumo
 git -C vendor/kumo apply ../../build/kumo-patches/0001-x86-first-light.patch
-(cd vendor/kumo && cargo xtask image --arch x86_64 --hardware generic-uefi-x86_64)
+git -C vendor/kumo apply ../../build/kumo-patches/0002-debug-panic-test.patch
+(cd vendor/kumo && KUMO_CONSOLE_LOGLEVEL=7 cargo xtask image --arch x86_64 --hardware generic-uefi-x86_64)
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kimbap-builder make fetch-guest-firmware
 docker run --rm --network=none --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kimbap-builder make guest-firmware kumo-esp
 ```
 
 Set `KUMO_ESP=/workspace/out/kumo-esp.img` when building an image (with `GUEST_FIRMWARE` if the firmware lives elsewhere) to stage the ESP and firmware under `/lib/kimbap`. Without `KUMO_ESP` the host image is unchanged from Phase 1. Pass `--phase 2` to `scripts/timing/phase1.py` (`summarize`, `qemu`, or `nuc`) to gate on KUMO as well. A run then also needs the sandboxed launch to reach `KIMBAP_KUMO_READY` within 30 s, and the CSV adds launch to Nijigumo banner and launch to Sora.
+
+`make kumo-debug` runs the Phase 2 debug lane in the builder, which carries QEMU, OVMF, and `gdb-multiarch`. It boots two debug copies of the staged ESP under QEMU, paused behind the GDB stub. In the first, GDB stops at `_start_bootinfo`, the kernel's ELF entry, and checks that `rdi` points at a current-ABI `BootInfo` with memory regions and the kernel at `0x1000000`. The second adds `options = kumo.panic_test` to `nijigumo.conf`. GDB stops in `core::panicking::panic_fmt`, and the caller's return address is symbolized against `kumo-kernel.elf` beside the `TOWER: KERNEL PANIC` transcript. Results go to `out/kumo-debug/{entry,panic}`, and `panic/panic.txt` holds the symbolized bundle.
+
+```sh
+docker run --rm --network=none --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kimbap-builder make kumo-debug
+```
