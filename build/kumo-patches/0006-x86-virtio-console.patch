@@ -1,0 +1,1899 @@
+Phase 3: amd64 KUMO serves its terminal on virtio-console (apply after 0005).
+
+- kumo-virtio gains a host-tested console engine (one port, receive and transmit
+  queues), per-queue notify addresses for PCI, and the register and DMA mappings
+  that drv-virtio-blk had to itself.
+- drv-virtio-console carries bytes between the device and Sora. Input Sora has no
+  room for stays in the device's buffers, and output waits in Sora's channel.
+- Sora scans PCI bus 0 for a disk and a console. The console gets MSI-X vector
+  0x33. Its input is one more keyboard, and terminal output goes to the kernel's
+  console and to it. The kernel log stays on the kernel's console alone.
+- When the host stops reading, Sora waits up to 1 s for a write, warns once, and
+  drops output for the virtio console until it has room.
+- Sora can ask the kernel's shell to answer on the root channel (SHELL_REPLY), so
+  `uptime`, `ps` and the rest reach the virtio console. Without one, nothing
+  changes.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 14f9eb8c..53c535e5 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -71,6 +71,7 @@ members = [
+     "userland/servers/drv-serial",
+     "userland/servers/drv-thermal",
+     "userland/servers/drv-virtio-blk",
++    "userland/servers/drv-virtio-console",
+     "userland/servers/fatfs",
+     "userland/servers/redoxfsd",
+     "userland/servers/identityd",
+diff --git a/kernel/src/usermode.rs b/kernel/src/usermode.rs
+index e00adaa2..d84ef1f8 100644
+--- a/kernel/src/usermode.rs
++++ b/kernel/src/usermode.rs
+@@ -4652,7 +4652,8 @@ pub fn poll_root_command(env: &mut crate::shell::ShellEnv) -> usize {
+         // A diagnostic exchange is not a completed shell line (no extra prompt).
+         return 0;
+     }
+-    let line = core::str::from_utf8(&buf[..len]).unwrap_or("");
++    let asked = buf[..len].strip_prefix(&kumo_abi::sys::SHELL_REPLY);
++    let line = core::str::from_utf8(asked.unwrap_or(&buf[..len])).unwrap_or("");
+     env.uptime_ns = kumo_hal::active::monotonic_nanos();
+     let preempt = crate::kdemo::preempt_stats();
+     env.preempt_ticks = preempt.ticks;
+@@ -4660,11 +4661,70 @@ pub fn poll_root_command(env: &mut crate::shell::ShellEnv) -> usize {
+     env.preempted_runaways = crate::user_thread::preempted_runaways();
+     env.census = shell_census();
+     let tasks = crate::kdemo::tasks();
++    if asked.is_some() {
++        let mut out = RootReply {
++            buf: [0; 256],
++            len: 0,
++        };
++        crate::shell::run_command(line, env, &tasks, &mut out);
++        out.flush();
++        send_root_reply(&kumo_abi::sys::SHELL_REPLY_END);
++        // Sora draws its own prompt once it has the whole answer.
++        return 0;
++    }
+     let mut out = crate::bootstrap::console::Writer;
+     crate::shell::run_command(line, env, &tasks, &mut out);
+     len
+ }
+ 
++/// Shell output on its way back to Sora ([`kumo_abi::sys::SHELL_REPLY`]).
++struct RootReply {
++    buf: [u8; 256],
++    len: usize,
++}
++
++impl RootReply {
++    fn flush(&mut self) {
++        if self.len != 0 {
++            send_root_reply(&self.buf[..self.len]);
++            self.len = 0;
++        }
++    }
++}
++
++impl core::fmt::Write for RootReply {
++    fn write_str(&mut self, text: &str) -> core::fmt::Result {
++        for &byte in text.as_bytes() {
++            self.buf[self.len] = byte;
++            self.len += 1;
++            if self.len == self.buf.len() {
++                self.flush();
++            }
++        }
++        Ok(())
++    }
++}
++
++/// Queue one message for Sora on the root channel. The channel borrow ends before the wake.
++fn send_root_reply(bytes: &[u8]) {
++    let Some(message) = Message::new(1, bytes, &[])
++        .ok()
++        .and_then(|message| KernelMessage::from_borrowed(message).ok())
++    else {
++        return;
++    };
++    let peer = with_sora_mut(|sora| {
++        let end = sora.kernel_end;
++        let channel = sora.engine.ipc_mut().channel_pair_mut(sora.root_channel)?;
++        let peer = channel.peer_object(end).koid();
++        channel.write(end, message).ok()?;
++        Some(peer)
++    });
++    if let Some(peer) = peer {
++        signal_and_wake(peer);
++    }
++}
++
+ /// J966_r33_001 (PLAN/014 MP0): the `mem` census, copied before anything prints. — TEAL
+ fn shell_census() -> crate::shell::Census {
+     let residents = crate::user_thread::resident_snapshot_wide();
+diff --git a/lib/kumo-abi/src/initrd.rs b/lib/kumo-abi/src/initrd.rs
+index ad511352..5519fa30 100644
+--- a/lib/kumo-abi/src/initrd.rs
++++ b/lib/kumo-abi/src/initrd.rs
+@@ -45,6 +45,8 @@ pub const REDOXFSD_PATH: &str = "bin/redoxfsd";
+ pub const REDOXPROBE_PATH: &str = "bin/redoxprobe";
+ /// SH8-d (j930): the virtio-blk disk driver Sora starts on boards with a virtio-mmio window.
+ pub const DRV_VIRTIO_BLK_PATH: &str = "bin/drv-virtio-blk";
++/// The virtio PCI console driver Sora starts on amd64.
++pub const DRV_VIRTIO_CONSOLE_PATH: &str = "bin/drv-virtio-console";
+ pub const FAT32_IMG_PATH: &str = "bin/fat32.img";
+ /// The identity service (PLAN/012): handed `/etc/passwd`, `/etc/group` and `/etc/shadow` as one
+ /// read-only bundle, it answers `verify` and `lookup` and is the only process that checks a
+diff --git a/lib/kumo-abi/src/lib.rs b/lib/kumo-abi/src/lib.rs
+index cec5e0fa..7b22a819 100644
+--- a/lib/kumo-abi/src/lib.rs
++++ b/lib/kumo-abi/src/lib.rs
+@@ -25,8 +25,8 @@ pub use initrd::{
+     entries, entry_paths, entry_table_bytes, find_entry, find_file, InitrdEntry, InitrdError,
+     InitrdFile, ACTORCALL_PATH, ARGS_PATH, AUTOEXEC_PATH, BMP_VIEW_PATH, BRUSH_PATH, CAT_PATH,
+     DRV_BLK_PATH, DRV_FB_PATH, DRV_GPU_PATH, DRV_I2C_HID_PATH, DRV_NVME_PATH, DRV_SERIAL_PATH,
+-    DRV_THERMAL_PATH, DRV_VIRTIO_BLK_PATH, DRV_XHCI_PATH, FAT32_IMG_PATH, FATFS_PATH,
+-    GFX_CLIENT_PATH, GFX_HOLD_PATH, GFX_KEYS_PATH, GPU_CONTAIN_CLIENT_PATH,
++    DRV_THERMAL_PATH, DRV_VIRTIO_BLK_PATH, DRV_VIRTIO_CONSOLE_PATH, DRV_XHCI_PATH, FAT32_IMG_PATH,
++    FATFS_PATH, GFX_CLIENT_PATH, GFX_HOLD_PATH, GFX_KEYS_PATH, GPU_CONTAIN_CLIENT_PATH,
+     GPU_CONTAIN_SERVER_PATH, GPU_LANE_PATH, GROUP_PATH, HELLO_PATH, HOSTNAME_PATH, IDENTITYD_PATH,
+     INITRD_HEADER_LEN, INITRD_MAX_ENTRIES, INITRD_TABLE_MAX, KILO_PATH, LS_PATH, LUA_REPL_PATH,
+     NETPROBE_PATH, NETSTACK_PATH, PASSWD_PATH, PAYLOADD_PATH, PAYLOAD_PIN_PATH, REDOXFSD_PATH,
+diff --git a/lib/kumo-abi/src/sys.rs b/lib/kumo-abi/src/sys.rs
+index 7b5b77ee..47bcafcf 100644
+--- a/lib/kumo-abi/src/sys.rs
++++ b/lib/kumo-abi/src/sys.rs
+@@ -312,6 +312,12 @@ pub const KERNEL_SHELL_COMMANDS: &[&str] = &[
+ /// child wait. A leading NUL keeps it from ever being a typed shell line.
+ pub const SORA_SERVING: [u8; 4] = *b"\0SRV";
+ 
++/// Before a line on the root channel: answer it there, not on the kernel's console. The output
++/// comes back in messages of at most 256 bytes, then [`SHELL_REPLY_END`] alone. Sora asks this
++/// way when its terminal is somewhere the kernel's console does not reach.
++pub const SHELL_REPLY: [u8; 4] = *b"\0SHL";
++pub const SHELL_REPLY_END: [u8; 1] = [0];
++
+ /// `LogLevel`'s level argument that reports the console level without changing it.
+ pub const LOG_LEVEL_QUERY: u64 = u64::MAX;
+ 
+diff --git a/lib/kumo-virtio/src/console.rs b/lib/kumo-virtio/src/console.rs
+new file mode 100644
+index 00000000..8dd2648a
+--- /dev/null
++++ b/lib/kumo-virtio/src/console.rs
+@@ -0,0 +1,513 @@
++//! The virtio console (virtio 1.2 section 5.3), one port and no `MULTIPORT`: queue 0 brings bytes
++//! in and queue 1 takes bytes out. The device has no request format, so each buffer is just bytes.
++//!
++//! Everything lives in ONE physically contiguous region the driver owns ([`DmaRegion`]): for each
++//! queue its rings, then one page of buffers. Descriptor `i` always names buffer `i`, so a buffer
++//! is either posted to the device or the driver's, and a bit per buffer says which.
++
++use crate::blk::DmaRegion;
++use crate::{
++    enable_queue, ids, mmio, negotiate, start_device, ActiveSplitQueue, Error, MmioIdentity,
++    NegotiatedFeatures, RegisterIo, SplitDescriptor, SplitQueueLayout, SplitQueueMemory,
++    SPLIT_QUEUE_ALIGN,
++};
++
++pub const BUFFERS: u16 = 16;
++/// Sora reads at most this many bytes per message, so one buffer is one message.
++pub const BUFFER_LEN: usize = 256;
++const RECEIVE: u16 = 0;
++const TRANSMIT: u16 = 1;
++const PAGE: usize = SPLIT_QUEUE_ALIGN as usize;
++const _: () = assert!(BUFFERS as usize * BUFFER_LEN <= PAGE);
++
++/// Offsets in one queue's half of the region.
++fn queue_span() -> Result<(usize, usize), Error> {
++    let rings = SplitQueueLayout::new(BUFFERS, SPLIT_QUEUE_ALIGN)?.total_len as usize;
++    let buffers = rings.next_multiple_of(PAGE);
++    Ok((buffers, buffers + PAGE))
++}
++
++/// How many bytes of contiguous, zeroed DMA memory [`Console::start`] needs.
++pub fn region_len() -> Result<usize, Error> {
++    Ok(2 * queue_span()?.1)
++}
++
++/// One queue whose descriptors each own a fixed buffer.
++struct BufferQueue {
++    queue: ActiveSplitQueue,
++    /// Where this queue's rings start in the region.
++    base: usize,
++    buffers: usize,
++    device_writes: bool,
++    avail_idx: u16,
++    used_seen: u16,
++    /// Bit `i`: the device has buffer `i`.
++    posted: u32,
++}
++
++impl BufferQueue {
++    fn buffer(&self, slot: usize) -> usize {
++        self.buffers + slot * BUFFER_LEN
++    }
++
++    fn free(&self) -> Option<usize> {
++        let slot = self.posted.trailing_ones() as usize;
++        (slot < usize::from(self.queue.layout.queue_size)).then_some(slot)
++    }
++
++    /// Give buffer `slot` to the device. The caller notifies it.
++    fn post(&mut self, mem: &mut impl DmaRegion, slot: usize, len: usize) {
++        debug_assert!(self.posted & 1 << slot == 0 && len <= BUFFER_LEN);
++        let layout = self.queue.layout;
++        let mut desc = SplitDescriptor::new(
++            mem.device_addr() + self.buffer(slot) as u64,
++            len as u32,
++            0,
++            0,
++        );
++        if self.device_writes {
++            desc = desc.writable();
++        }
++        let table = self.base + layout.desc_offset as usize;
++        mem.write(table + slot * SplitDescriptor::ENCODED_LEN, &desc.encode());
++        let avail = self.base + layout.avail_offset as usize;
++        let entry = usize::from(self.avail_idx % layout.queue_size);
++        mem.write(avail + 4 + entry * 2, &(slot as u16).to_le_bytes());
++        mem.barrier();
++        self.avail_idx = self.avail_idx.wrapping_add(1);
++        mem.write(avail + 2, &self.avail_idx.to_le_bytes());
++        mem.barrier();
++        self.posted |= 1 << slot;
++    }
++
++    /// The next buffer the device is done with, and how many bytes it wrote there.
++    fn take(&mut self, mem: &mut impl DmaRegion) -> Result<Option<(usize, usize)>, Error> {
++        let layout = self.queue.layout;
++        let used = self.base + layout.used_offset as usize;
++        let mut idx = [0; 2];
++        mem.read(used + 2, &mut idx);
++        if u16::from_le_bytes(idx) == self.used_seen {
++            return Ok(None);
++        }
++        mem.barrier();
++        let entry = usize::from(self.used_seen % layout.queue_size);
++        let mut elem = [0; 8];
++        mem.read(used + 4 + entry * 8, &mut elem);
++        let slot = u32::from_le_bytes([elem[0], elem[1], elem[2], elem[3]]);
++        let len = u32::from_le_bytes([elem[4], elem[5], elem[6], elem[7]]) as usize;
++        if slot >= u32::from(layout.queue_size) || self.posted & 1 << slot == 0 || len > BUFFER_LEN
++        {
++            return Err(Error::UsedRingInvalid);
++        }
++        self.used_seen = self.used_seen.wrapping_add(1);
++        self.posted &= !(1 << slot);
++        Ok(Some((slot as usize, len)))
++    }
++}
++
++/// A live console: both queues running, every receive buffer with the device.
++pub struct Console {
++    receive: BufferQueue,
++    transmit: BufferQueue,
++    /// Whether the last byte sent was a carriage return.
++    after_cr: bool,
++}
++
++impl Console {
++    /// Negotiate with the device, set up both queues in `mem` and hand it the receive buffers.
++    pub fn start(io: &mut impl RegisterIo, mem: &mut impl DmaRegion) -> Result<Self, Error> {
++        let identity = MmioIdentity::new(
++            io.read32(mmio::MAGIC_VALUE),
++            io.read32(mmio::VERSION),
++            io.read32(mmio::DEVICE_ID),
++            io.read32(mmio::VENDOR_ID),
++        )
++        .require_modern(ids::CONSOLE)?;
++        // No optional feature: size, multiport and emergency write are all left alone.
++        let negotiated = negotiate(io, identity, |_| Ok(0))?;
++        let receive = Self::queue(io, mem, negotiated, RECEIVE)?;
++        let transmit = Self::queue(io, mem, negotiated, TRANSMIT)?;
++        start_device(io)?;
++        let mut console = Self {
++            receive,
++            transmit,
++            after_cr: false,
++        };
++        while let Some(slot) = console.receive.free() {
++            console.receive.post(mem, slot, BUFFER_LEN);
++        }
++        io.write32(mmio::QUEUE_NOTIFY, u32::from(RECEIVE));
++        Ok(console)
++    }
++
++    fn queue(
++        io: &mut impl RegisterIo,
++        mem: &impl DmaRegion,
++        negotiated: NegotiatedFeatures,
++        index: u16,
++    ) -> Result<BufferQueue, Error> {
++        let (buffers, span) = queue_span()?;
++        let base = usize::from(index) * span;
++        let queue = enable_queue(
++            io,
++            negotiated,
++            index,
++            SplitQueueMemory {
++                device_addr: mem.device_addr() + base as u64,
++                len: buffers as u64,
++                preferred_size: BUFFERS,
++            },
++        )?;
++        Ok(BufferQueue {
++            queue,
++            base,
++            buffers: base + buffers,
++            device_writes: index == RECEIVE,
++            avail_idx: 0,
++            used_seen: 0,
++            posted: 0,
++        })
++    }
++
++    /// Copy the next input into `out` and return its length and buffer. The buffer stays the
++    /// driver's until [`Self::release`], so input nobody can take yet stops the host's writes
++    /// instead of piling up in the guest.
++    pub fn receive(
++        &mut self,
++        mem: &mut impl DmaRegion,
++        out: &mut [u8; BUFFER_LEN],
++    ) -> Result<Option<(usize, usize)>, Error> {
++        let Some((slot, len)) = self.receive.take(mem)? else {
++            return Ok(None);
++        };
++        mem.read(self.receive.buffer(slot), &mut out[..len]);
++        Ok(Some((slot, len)))
++    }
++
++    /// Return a receive buffer to the device.
++    pub fn release(&mut self, io: &mut impl RegisterIo, mem: &mut impl DmaRegion, slot: usize) {
++        self.receive.post(mem, slot, BUFFER_LEN);
++        io.write32(mmio::QUEUE_NOTIFY, u32::from(RECEIVE));
++    }
++
++    /// Take back the transmit buffers the device has finished with.
++    pub fn reclaim(&mut self, mem: &mut impl DmaRegion) -> Result<(), Error> {
++        while self.transmit.take(mem)?.is_some() {}
++        Ok(())
++    }
++
++    /// Whether [`Self::send`] can take a byte now.
++    pub fn can_send(&self) -> bool {
++        self.transmit.free().is_some()
++    }
++
++    /// Send the start of `bytes` in one buffer and return how many it took: 0 when every buffer
++    /// is with the device. A terminal needs a carriage return before each newline, as COM1 gets.
++    pub fn send(
++        &mut self,
++        io: &mut impl RegisterIo,
++        mem: &mut impl DmaRegion,
++        bytes: &[u8],
++    ) -> usize {
++        let Some(slot) = self.transmit.free().filter(|_| !bytes.is_empty()) else {
++            return 0;
++        };
++        let mut out = [0; BUFFER_LEN];
++        let (mut len, mut taken) = (0, 0);
++        for &byte in bytes {
++            let add_cr = byte == b'\n' && !self.after_cr;
++            if len + 1 + usize::from(add_cr) > BUFFER_LEN {
++                break;
++            }
++            if add_cr {
++                out[len] = b'\r';
++                len += 1;
++            }
++            out[len] = byte;
++            len += 1;
++            taken += 1;
++            self.after_cr = byte == b'\r';
++        }
++        mem.write(self.transmit.buffer(slot), &out[..len]);
++        self.transmit.post(mem, slot, len);
++        io.write32(mmio::QUEUE_NOTIFY, u32::from(TRANSMIT));
++        taken
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    extern crate std;
++    use super::*;
++    use crate::{device_features, device_status, split_ring};
++    use std::cell::RefCell;
++    use std::rc::Rc;
++    use std::vec::Vec;
++
++    const BASE: u64 = 0x4_0000_0000;
++    type Ram = Rc<RefCell<Vec<u8>>>;
++
++    struct Region(Ram);
++
++    impl DmaRegion for Region {
++        fn device_addr(&self) -> u64 {
++            BASE
++        }
++        fn write(&mut self, offset: usize, bytes: &[u8]) {
++            self.0.borrow_mut()[offset..offset + bytes.len()].copy_from_slice(bytes);
++        }
++        fn read(&mut self, offset: usize, out: &mut [u8]) {
++            out.copy_from_slice(&self.0.borrow()[offset..offset + out.len()]);
++        }
++        fn barrier(&mut self) {}
++    }
++
++    #[derive(Default)]
++    struct Ring {
++        ready: u32,
++        size: u32,
++        addrs: [u32; 6],
++        taken: u16,
++        used: u16,
++    }
++
++    /// A console device that works on its queues only when told to, as a host thread does.
++    struct Device {
++        ram: Ram,
++        id: u32,
++        status: u32,
++        feature_sel: u32,
++        accepted: [u32; 2],
++        driver_sel: u32,
++        queue: usize,
++        rings: [Ring; 2],
++        notified: Vec<u32>,
++    }
++
++    impl Device {
++        fn addr(&self, queue: usize, i: usize) -> usize {
++            let addrs = &self.rings[queue].addrs;
++            ((u64::from(addrs[i]) | u64::from(addrs[i + 1]) << 32) - BASE) as usize
++        }
++
++        fn bytes(&self, at: usize, len: usize) -> Vec<u8> {
++            self.ram.borrow()[at..at + len].to_vec()
++        }
++
++        fn word(&self, at: usize) -> u16 {
++            u16::from_le_bytes(self.bytes(at, 2).try_into().unwrap())
++        }
++
++        /// Pop one chain: its head, buffer offset, length and flags.
++        fn pop(&mut self, queue: usize) -> Option<(u16, usize, usize, u16)> {
++            assert!(self.status & device_status::DRIVER_OK != 0 && self.rings[queue].ready == 1);
++            let avail = self.addr(queue, 2);
++            let taken = self.rings[queue].taken;
++            if self.word(avail + 2) == taken {
++                return None;
++            }
++            self.rings[queue].taken = taken.wrapping_add(1);
++            let size = self.rings[queue].size as usize;
++            let head = self.word(avail + 4 + usize::from(taken) % size * 2);
++            let desc = self.bytes(self.addr(queue, 0) + usize::from(head) * 16, 16);
++            let address = u64::from_le_bytes(desc[0..8].try_into().unwrap());
++            let len = u32::from_le_bytes(desc[8..12].try_into().unwrap()) as usize;
++            let flags = u16::from_le_bytes(desc[12..14].try_into().unwrap());
++            Some((head, (address - BASE) as usize, len, flags))
++        }
++
++        fn complete(&mut self, queue: usize, head: u32, len: u32) {
++            let at = self.addr(queue, 4);
++            let ring = &mut self.rings[queue];
++            let entry = at + 4 + usize::from(ring.used) % ring.size as usize * 8;
++            ring.used = ring.used.wrapping_add(1);
++            let mut ram = self.ram.borrow_mut();
++            ram[entry..entry + 4].copy_from_slice(&head.to_le_bytes());
++            ram[entry + 4..entry + 8].copy_from_slice(&len.to_le_bytes());
++            ram[at + 2..at + 4].copy_from_slice(&ring.used.to_le_bytes());
++        }
++
++        /// The host types `bytes`; how many the guest had room for.
++        fn input(&mut self, bytes: &[u8]) -> usize {
++            let mut done = 0;
++            for piece in bytes.chunks(BUFFER_LEN) {
++                let Some((head, at, len, flags)) = self.pop(0) else {
++                    break;
++                };
++                assert_eq!((len, flags), (BUFFER_LEN, split_ring::DESC_F_WRITE));
++                self.ram.borrow_mut()[at..at + piece.len()].copy_from_slice(piece);
++                self.complete(0, u32::from(head), piece.len() as u32);
++                done += piece.len();
++            }
++            done
++        }
++
++        /// The host reads everything sent so far.
++        fn output(&mut self) -> Vec<u8> {
++            let mut out = Vec::new();
++            while let Some((head, at, len, flags)) = self.pop(1) {
++                assert_eq!(flags, 0);
++                out.extend(self.bytes(at, len));
++                self.complete(1, u32::from(head), 0);
++            }
++            out
++        }
++    }
++
++    impl RegisterIo for Device {
++        fn read32(&mut self, offset: u32) -> u32 {
++            match offset {
++                mmio::MAGIC_VALUE => mmio::MAGIC,
++                mmio::VERSION => mmio::VERSION_MODERN,
++                mmio::DEVICE_ID => self.id,
++                // Everything is offered; the driver must take VERSION_1 alone.
++                mmio::DEVICE_FEATURES => u32::MAX,
++                mmio::QUEUE_NUM_MAX => 128,
++                mmio::QUEUE_READY => self.rings[self.queue].ready,
++                mmio::STATUS => self.status,
++                _ => 0,
++            }
++        }
++
++        fn write32(&mut self, offset: u32, value: u32) {
++            let ring = &mut self.rings[self.queue];
++            match offset {
++                mmio::STATUS => self.status = value,
++                mmio::DEVICE_FEATURES_SEL => self.feature_sel = value,
++                mmio::DRIVER_FEATURES_SEL => self.driver_sel = value,
++                mmio::DRIVER_FEATURES => self.accepted[self.driver_sel as usize] = value,
++                mmio::QUEUE_SEL => self.queue = value as usize,
++                mmio::QUEUE_NUM => ring.size = value,
++                mmio::QUEUE_READY => {
++                    assert_eq!(self.status & device_status::DRIVER_OK, 0);
++                    ring.ready = value;
++                }
++                mmio::QUEUE_DESC_LOW => ring.addrs[0] = value,
++                mmio::QUEUE_DESC_HIGH => ring.addrs[1] = value,
++                mmio::QUEUE_AVAIL_LOW => ring.addrs[2] = value,
++                mmio::QUEUE_AVAIL_HIGH => ring.addrs[3] = value,
++                mmio::QUEUE_USED_LOW => ring.addrs[4] = value,
++                mmio::QUEUE_USED_HIGH => ring.addrs[5] = value,
++                mmio::QUEUE_NOTIFY => self.notified.push(value),
++                _ => {}
++            }
++        }
++    }
++
++    fn started() -> (Device, Region, Console) {
++        let ram: Ram = Rc::new(RefCell::new(std::vec![0; region_len().unwrap()]));
++        let mut device = Device {
++            ram: ram.clone(),
++            id: ids::CONSOLE,
++            status: 0,
++            feature_sel: 0,
++            accepted: [0; 2],
++            driver_sel: 0,
++            queue: 0,
++            rings: Default::default(),
++            notified: Vec::new(),
++        };
++        let mut mem = Region(ram);
++        let console = Console::start(&mut device, &mut mem).unwrap();
++        (device, mem, console)
++    }
++
++    #[test]
++    fn takes_only_version_one_and_offers_every_receive_buffer() {
++        let (mut device, _, _) = started();
++        assert_eq!(
++            device.accepted,
++            [0, (device_features::VERSION_1 >> 32) as u32]
++        );
++        assert_eq!(device.notified, [0]);
++        assert_eq!((0..99).take_while(|_| device.pop(0).is_some()).count(), 16);
++        assert!(device.pop(1).is_none(), "nothing is sent unasked");
++    }
++
++    #[test]
++    fn refuses_another_device() {
++        let (mut device, mut mem, _) = started();
++        device.id = ids::BLOCK;
++        assert_eq!(
++            Console::start(&mut device, &mut mem).err(),
++            Some(Error::UnsupportedDevice)
++        );
++    }
++
++    #[test]
++    fn input_keeps_its_order_past_the_index_wrap() {
++        let (mut device, mut mem, mut console) = started();
++        let mut out = [0; BUFFER_LEN];
++        for round in 0..70_000u32 {
++            let typed = round.to_le_bytes();
++            assert_eq!(device.input(&typed), 4);
++            let (slot, len) = console.receive(&mut mem, &mut out).unwrap().unwrap();
++            assert_eq!(out[..len], typed);
++            console.release(&mut device, &mut mem, slot);
++        }
++        assert_eq!(console.receive(&mut mem, &mut out), Ok(None));
++    }
++
++    #[test]
++    fn input_nobody_takes_stops_the_host() {
++        let (mut device, mut mem, mut console) = started();
++        assert_eq!(device.input(&[b'x'; 5000]), 4096);
++        let mut out = [0; BUFFER_LEN];
++        let (slot, _) = console.receive(&mut mem, &mut out).unwrap().unwrap();
++        assert_eq!(device.input(b"y"), 0, "a held buffer is not the device's");
++        console.release(&mut device, &mut mem, slot);
++        assert_eq!(device.input(b"y"), 1);
++    }
++
++    #[test]
++    fn output_waits_for_the_host_and_loses_nothing() {
++        let (mut device, mut mem, mut console) = started();
++        let text: Vec<u8> = (0..20_000u32).map(|i| b'a' + (i % 23) as u8).collect();
++        let (mut sent, mut seen) = (0, Vec::new());
++        while sent < text.len() {
++            let n = console.send(&mut device, &mut mem, &text[sent..]);
++            sent += n;
++            if n == 0 {
++                assert!(!console.can_send());
++                seen.extend(device.output());
++                console.reclaim(&mut mem).unwrap();
++            }
++        }
++        seen.extend(device.output());
++        assert_eq!(seen, text);
++        assert_eq!(device.notified.last(), Some(&1));
++    }
++
++    #[test]
++    fn newlines_get_one_carriage_return() {
++        let (mut device, mut mem, mut console) = started();
++        for piece in [&b"a\nb\r"[..], b"\nc\r\n", b"\n"] {
++            assert_eq!(
++                console.send(&mut device, &mut mem, piece),
++                piece.len(),
++                "a pair split over two messages stays one"
++            );
++        }
++        assert_eq!(device.output(), b"a\r\nb\r\nc\r\n\r\n");
++        // A newline that no longer fits with its carriage return waits for the next buffer.
++        let mut line = [b'x'; BUFFER_LEN];
++        line[BUFFER_LEN - 1] = b'\n';
++        assert_eq!(console.send(&mut device, &mut mem, &line), BUFFER_LEN - 1);
++    }
++
++    #[test]
++    fn a_buffer_the_device_was_not_given_is_an_error() {
++        for (head, len) in [(16, 1), (0, 257)] {
++            let (mut device, mut mem, mut console) = started();
++            device.complete(0, head, len);
++            let mut out = [0; BUFFER_LEN];
++            assert_eq!(
++                console.receive(&mut mem, &mut out),
++                Err(Error::UsedRingInvalid)
++            );
++        }
++        let (mut device, mut mem, mut console) = started();
++        device.complete(1, 3, 0);
++        assert_eq!(console.reclaim(&mut mem), Err(Error::UsedRingInvalid));
++    }
++}
+diff --git a/lib/kumo-virtio/src/lib.rs b/lib/kumo-virtio/src/lib.rs
+index 13550845..98905da1 100644
+--- a/lib/kumo-virtio/src/lib.rs
++++ b/lib/kumo-virtio/src/lib.rs
+@@ -8,6 +8,8 @@
+ //! SH8-d (j930): [`blk`] adds the request engine `drv-virtio-blk` drives.
+ 
+ pub mod blk;
++pub mod console;
++pub mod mapped;
+ pub mod pci;
+ 
+ pub mod mmio {
+@@ -47,7 +49,9 @@ pub mod mmio {
+ pub mod ids {
+     pub const NONE: u32 = 0;
+     pub const BLOCK: u32 = 2;
++    pub const CONSOLE: u32 = 3;
+     pub const TRANSITIONAL_BLOCK: u32 = 0x1001;
++    pub const TRANSITIONAL_CONSOLE: u32 = 0x1003;
+ }
+ 
+ pub mod block {
+@@ -132,6 +136,8 @@ pub enum Error {
+     QueueRejected,
+     DriverStatusInvalid,
+     DriverRejected,
++    /// The device used a buffer it was not given.
++    UsedRingInvalid,
+ }
+ 
+ /// A dword register port for the modern virtio-MMIO register window. A live
+@@ -198,7 +204,21 @@ pub fn negotiate_writable_block<IO: RegisterIo>(io: &mut IO) -> Result<Negotiate
+         io.read32(mmio::VENDOR_ID),
+     )
+     .require_modern_block()?;
++    negotiate(io, identity, |offered| {
++        if BlockConfig::is_read_only(offered) {
++            return Err(Error::ReadOnlyDevice);
++        }
++        Ok(offered & block::FEATURE_FLUSH)
++    })
++}
+ 
++/// Reset the device and negotiate VERSION_1 plus what `choose` takes from the offered features.
++/// `choose` may refuse the device instead.
++fn negotiate<IO: RegisterIo>(
++    io: &mut IO,
++    identity: MmioIdentity,
++    choose: impl FnOnce(u64) -> Result<u64, Error>,
++) -> Result<NegotiatedFeatures, Error> {
+     io.write32(mmio::STATUS, 0);
+     let mut reset = false;
+     for _ in 0..RESET_POLL_LIMIT {
+@@ -220,11 +240,10 @@ pub fn negotiate_writable_block<IO: RegisterIo>(io: &mut IO) -> Result<Negotiate
+     if offered & device_features::VERSION_1 == 0 {
+         return fail_negotiation(io, progress, Error::MissingVersion1);
+     }
+-    if BlockConfig::is_read_only(offered) {
+-        return fail_negotiation(io, progress, Error::ReadOnlyDevice);
+-    }
+-
+-    let accepted = device_features::VERSION_1 | (offered & block::FEATURE_FLUSH);
++    let accepted = match choose(offered) {
++        Ok(optional) => device_features::VERSION_1 | optional,
++        Err(error) => return fail_negotiation(io, progress, error),
++    };
+     write_driver_features(io, accepted);
+ 
+     progress |= device_status::FEATURES_OK;
+@@ -263,6 +282,22 @@ pub fn activate_block_queue<IO: RegisterIo>(
+     negotiated: NegotiatedFeatures,
+     queue_index: u16,
+     memory: SplitQueueMemory,
++) -> Result<ActiveSplitQueue, Error> {
++    let queue = enable_queue(io, negotiated, queue_index, memory)?;
++    start_device(io)?;
++    Ok(queue)
++}
++
++/// The status between feature negotiation and [`start_device`].
++const READY_STATUS: u32 =
++    device_status::ACKNOWLEDGE | device_status::DRIVER | device_status::FEATURES_OK;
++
++/// Program one split queue and enable it, before the device goes live.
++fn enable_queue<IO: RegisterIo>(
++    io: &mut IO,
++    negotiated: NegotiatedFeatures,
++    queue_index: u16,
++    memory: SplitQueueMemory,
+ ) -> Result<ActiveSplitQueue, Error> {
+     if negotiated.accepted & device_features::VERSION_1 == 0 {
+         return Err(Error::MissingVersion1);
+@@ -277,8 +312,7 @@ pub fn activate_block_queue<IO: RegisterIo>(
+         return Err(Error::QueueMemoryMisaligned);
+     }
+ 
+-    let ready_status =
+-        device_status::ACKNOWLEDGE | device_status::DRIVER | device_status::FEATURES_OK;
++    let ready_status = READY_STATUS;
+     let observed = io.read32(mmio::STATUS);
+     if observed & device_status::DEVICE_NEEDS_RESET != 0 {
+         return Err(Error::DeviceNeedsReset);
+@@ -330,6 +364,18 @@ pub fn activate_block_queue<IO: RegisterIo>(
+         return fail_activation(io, ready_status, Error::QueueRejected);
+     }
+ 
++    Ok(ActiveSplitQueue {
++        index: queue_index,
++        layout,
++        descriptor,
++        available,
++        used,
++    })
++}
++
++/// Set `DRIVER_OK` once every queue is enabled.
++fn start_device<IO: RegisterIo>(io: &mut IO) -> Result<(), Error> {
++    let ready_status = READY_STATUS;
+     let observed = io.read32(mmio::STATUS);
+     if observed & device_status::DEVICE_NEEDS_RESET != 0 {
+         return fail_activation(io, ready_status, Error::DeviceNeedsReset);
+@@ -346,14 +392,7 @@ pub fn activate_block_queue<IO: RegisterIo>(
+     if observed != (ready_status | device_status::DRIVER_OK) {
+         return fail_activation(io, ready_status, Error::DriverRejected);
+     }
+-
+-    Ok(ActiveSplitQueue {
+-        index: queue_index,
+-        layout,
+-        descriptor,
+-        available,
+-        used,
+-    })
++    Ok(())
+ }
+ 
+ fn bounded_queue_size(maximum: u32, preferred: u16) -> Result<u16, Error> {
+@@ -422,6 +461,10 @@ impl MmioIdentity {
+     }
+ 
+     pub fn require_modern_block(self) -> Result<Self, Error> {
++        self.require_modern(ids::BLOCK)
++    }
++
++    pub fn require_modern(self, device_id: u32) -> Result<Self, Error> {
+         if self.magic != mmio::MAGIC {
+             return Err(Error::BadMagic);
+         }
+@@ -432,7 +475,7 @@ impl MmioIdentity {
+         }
+         match self.device_id {
+             ids::NONE => Err(Error::MissingDevice),
+-            ids::BLOCK => Ok(self),
++            id if id == device_id => Ok(self),
+             _ => Err(Error::UnsupportedDevice),
+         }
+     }
+diff --git a/lib/kumo-virtio/src/mapped.rs b/lib/kumo-virtio/src/mapped.rs
+new file mode 100644
+index 00000000..5d964cda
+--- /dev/null
++++ b/lib/kumo-virtio/src/mapped.rs
+@@ -0,0 +1,86 @@
++//! The two memory ranges a virtio driver process maps, behind the traits the engines use:
++//! a PCI function's registers and the driver's own DMA memory. Every access is volatile.
++
++use crate::blk::DmaRegion;
++use crate::pci::Window;
++
++/// The mapped registers of a virtio PCI function; the transport keeps offsets inside them.
++pub struct PciWindow(u64);
++
++impl PciWindow {
++    /// # Safety
++    /// `va` must map, as Device memory for as long as this lives, the whole window of a layout
++    /// that `Bootstrap::decode` accepted, and the transport must be made with that layout.
++    pub const unsafe fn new(va: u64) -> Self {
++        Self(va)
++    }
++}
++
++macro_rules! window_access {
++    ($($read:ident $write:ident $word:ty),*) => {
++        $(
++            fn $read(&mut self, offset: u32) -> $word {
++                // SAFETY: `new` promised the mapping, and `Bootstrap::decode` bounded every
++                // structure to it.
++                unsafe { ((self.0 + u64::from(offset)) as *const $word).read_volatile() }
++            }
++
++            fn $write(&mut self, offset: u32, value: $word) {
++                // SAFETY: as the read.
++                unsafe { ((self.0 + u64::from(offset)) as *mut $word).write_volatile(value) }
++            }
++        )*
++    };
++}
++
++impl Window for PciWindow {
++    window_access!(read8 write8 u8, read16 write16 u16, read32 write32 u32);
++}
++
++/// Physically contiguous memory the driver shares with its device.
++pub struct Dma {
++    va: u64,
++    phys: u64,
++    len: usize,
++}
++
++impl Dma {
++    /// # Safety
++    /// `va` must map `len` contiguous bytes at physical address `phys`, readable, writable and
++    /// used through this value alone for as long as it lives.
++    pub const unsafe fn new(va: u64, phys: u64, len: usize) -> Self {
++        Self { va, phys, len }
++    }
++}
++
++impl DmaRegion for Dma {
++    fn device_addr(&self) -> u64 {
++        self.phys
++    }
++
++    fn write(&mut self, offset: usize, bytes: &[u8]) {
++        assert!(offset + bytes.len() <= self.len);
++        // Volatile so the device sees each byte (the J539/J540 noalias lesson).
++        for (i, b) in bytes.iter().enumerate() {
++            // SAFETY: inside the mapping `new` promised.
++            unsafe { ((self.va + (offset + i) as u64) as *mut u8).write_volatile(*b) }
++        }
++    }
++
++    fn read(&mut self, offset: usize, out: &mut [u8]) {
++        assert!(offset + out.len() <= self.len);
++        for (i, b) in out.iter_mut().enumerate() {
++            // SAFETY: as `write`.
++            *b = unsafe { ((self.va + (offset + i) as u64) as *const u8).read_volatile() };
++        }
++    }
++
++    fn barrier(&mut self) {
++        // Order DMA-visible accesses against each other and the doorbell (outer shareable).
++        #[cfg(target_arch = "aarch64")]
++        // SAFETY: a barrier has no other effect.
++        unsafe {
++            core::arch::asm!("dmb osh", options(nostack, preserves_flags));
++        }
++    }
++}
+diff --git a/lib/kumo-virtio/src/pci.rs b/lib/kumo-virtio/src/pci.rs
+index 532c5018..787243c0 100644
+--- a/lib/kumo-virtio/src/pci.rs
++++ b/lib/kumo-virtio/src/pci.rs
+@@ -33,10 +33,19 @@ const QUEUE_DEVICE: u32 = 48;
+ 
+ /// Whether a function is a virtio block device, by either ID it can carry.
+ pub fn is_block(function: &Function) -> bool {
++    is_device(function, ids::BLOCK, ids::TRANSITIONAL_BLOCK)
++}
++
++/// Whether a function is a virtio console, by either ID it can carry.
++pub fn is_console(function: &Function) -> bool {
++    is_device(function, ids::CONSOLE, ids::TRANSITIONAL_CONSOLE)
++}
++
++fn is_device(function: &Function, modern: u32, transitional: u32) -> bool {
+     function.endpoint
+         && function.vendor == VENDOR
+-        && (function.device == MODERN_ID_BASE + ids::BLOCK as u16
+-            || function.device == ids::TRANSITIONAL_BLOCK as u16)
++        && (function.device == MODERN_ID_BASE + modern as u16
++            || function.device == transitional as u16)
+ }
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+@@ -228,17 +237,23 @@ pub struct PciTransport<W> {
+     window: W,
+     layout: Layout,
+     device_id: u32,
+-    /// Where the enabled queue is notified; one queue per driver so far.
+-    notify: Option<u32>,
++    /// The queue the queue registers name now.
++    selected: usize,
++    /// Where each enabled queue is notified.
++    notify: [Option<u32>; MAX_QUEUES],
+ }
+ 
++/// The most queues a driver here uses: a console's receive and transmit queues.
++const MAX_QUEUES: usize = 2;
++
+ impl<W: Window> PciTransport<W> {
+     pub fn new(window: W, layout: Layout, device_id: u32) -> Self {
+         Self {
+             window,
+             layout,
+             device_id,
+-            notify: None,
++            selected: 0,
++            notify: [None; MAX_QUEUES],
+         }
+     }
+ 
+@@ -265,6 +280,9 @@ impl<W: Window> PciTransport<W> {
+ 
+     fn enable_queue(&mut self) {
+         let common = self.layout.common;
++        if self.selected >= MAX_QUEUES {
++            return;
++        }
+         self.window.write16(common + QUEUE_MSIX_VECTOR, 0);
+         // A device that cannot take the vector reads back 0xffff. Leave the queue off then:
+         // it would never interrupt, and `activate_block_queue` reports the refusal.
+@@ -281,7 +299,7 @@ impl<W: Window> PciTransport<W> {
+         else {
+             return;
+         };
+-        self.notify = Some(self.layout.notify + at);
++        self.notify[self.selected] = Some(self.layout.notify + at);
+         self.window.write16(common + QUEUE_ENABLE, 1);
+     }
+ }
+@@ -340,11 +358,14 @@ impl<W: Window> RegisterIo for PciTransport<W> {
+                 self.window.write32(common + DRIVER_FEATURE_SELECT, value);
+             }
+             mmio::DRIVER_FEATURES => self.window.write32(common + DRIVER_FEATURE, value),
+-            mmio::QUEUE_SEL => self.window.write16(common + QUEUE_SELECT, value as u16),
++            mmio::QUEUE_SEL => {
++                self.selected = value as usize;
++                self.window.write16(common + QUEUE_SELECT, value as u16);
++            }
+             mmio::QUEUE_NUM => self.window.write16(common + QUEUE_SIZE, value as u16),
+             mmio::QUEUE_READY if value == 1 => self.enable_queue(),
+             mmio::QUEUE_NOTIFY => {
+-                if let Some(at) = self.notify {
++                if let Some(at) = self.notify.get(value as usize).copied().flatten() {
+                     self.window.write16(at, value as u16);
+                 }
+             }
+@@ -555,6 +576,23 @@ mod tests {
+         assert_eq!(activate(&mut device), Err(Error::QueueRejected));
+     }
+ 
++    #[test]
++    fn each_queue_is_notified_at_its_own_address() {
++        let mut device = Device::new(WRITABLE);
++        let layout = place(crosvm()).unwrap();
++        let mut io = PciTransport::new(&mut device, layout, ids::CONSOLE);
++        for queue in [0, 1] {
++            io.window.ram[QUEUE_NOTIFY_OFF as usize] = 5 + queue as u8;
++            io.write32(mmio::QUEUE_SEL, queue);
++            io.write32(mmio::QUEUE_READY, 1);
++        }
++        io.write32(mmio::QUEUE_NOTIFY, 0);
++        io.write32(mmio::QUEUE_NOTIFY, 1);
++        io.write32(mmio::QUEUE_NOTIFY, 2);
++        let notified: Vec<_> = device.writes.iter().filter(|w| w.0 >= 0x3000).collect();
++        assert_eq!(notified, [&(0x3000 + 5 * 4, 0), &(0x3000 + 6 * 4, 1)]);
++    }
++
+     #[test]
+     fn probing_features_leaves_the_device_reset() {
+         let mut device = Device::new(WRITABLE | block::FEATURE_RO);
+diff --git a/toolchain/sdk/licenses.py b/toolchain/sdk/licenses.py
+index e5566cfc..26d11932 100755
+--- a/toolchain/sdk/licenses.py
++++ b/toolchain/sdk/licenses.py
+@@ -159,7 +159,7 @@ FIRST_PARTY = ["kumo", "relibc", "rust-std-deps", "boot-deps"]
+ INITRD = {name: FIRST_PARTY for name in (
+     "bin/sora", "bin/svc-health", "bin/ttyd", "bin/drv-serial", "bin/drv-gpu", "bin/drv-i2c-hid",
+     "bin/drv-xhci", "bin/drv-nvme", "bin/drv-blk", "bin/drv-thermal", "bin/fatfs", "bin/redoxfsd",
+-    "bin/drv-virtio-blk", "bin/identityd", "bin/netstack", "bin/netprobe", "bin/actorprobe",
++    "bin/drv-virtio-blk", "bin/drv-virtio-console", "bin/identityd", "bin/netstack", "bin/netprobe", "bin/actorprobe",
+     "bin/asidpair", "bin/actorcall", "bin/ax4idle", "bin/persona-linux-shim", "bin/hello",
+     "bin/gfx-client", "bin/gfx-keys", "bin/gfx-hold", "bin/gpu-client", "bin/gpu-contain-server",
+     "bin/gpu-contain-client", "bin/ls", "bin/args", "bin/cat", "bin/wc", "bin/lua-repl", "bin/threads",
+diff --git a/userland/kumo-rt/src/sys.rs b/userland/kumo-rt/src/sys.rs
+index eada91d7..6b63b57c 100644
+--- a/userland/kumo-rt/src/sys.rs
++++ b/userland/kumo-rt/src/sys.rs
+@@ -891,6 +891,30 @@ pub fn channel_write(_channel: Handle, _ptr: *const u8, _len: usize) -> Status {
+     kumo_abi::Errno::NotSupported.status()
+ }
+ 
++/// Write one message unless the reader's inbox is full, which answers `Errno::ShouldWait`: the
++/// kernel's pipe bound (`CHANNEL_WRITE_BOUNDED`), without parking.
++#[cfg(any(
++    target_arch = "aarch64",
++    all(target_arch = "x86_64", target_os = "none")
++))]
++pub fn channel_try_write(channel: Handle, bytes: &[u8]) -> Status {
++    syscall(
++        Syscall::ChannelWrite,
++        channel.0 as u64,
++        bytes.as_ptr() as u64,
++        bytes.len() as u64,
++        kumo_abi::sys::CHANNEL_WRITE_BOUNDED | kumo_abi::sys::CHANNEL_WRITE_NONBLOCK,
++    ) as Status
++}
++
++#[cfg(not(any(
++    target_arch = "aarch64",
++    all(target_arch = "x86_64", target_os = "none")
++)))]
++pub fn channel_try_write(_channel: Handle, _bytes: &[u8]) -> Status {
++    kumo_abi::Errno::NotSupported.status()
++}
++
+ /// Call a server over `handle` with up to [`kumo_abi::MAX_CALL_BYTES`] payload bytes and block
+ /// until it replies or `deadline_ns` (absolute monotonic nanoseconds; `0` = no deadline)
+ /// passes (AX2).
+diff --git a/userland/servers/drv-virtio-blk/src/main.rs b/userland/servers/drv-virtio-blk/src/main.rs
+index 41df9c43..68f5575e 100644
+--- a/userland/servers/drv-virtio-blk/src/main.rs
++++ b/userland/servers/drv-virtio-blk/src/main.rs
+@@ -23,10 +23,10 @@ use kumo_rt::{
+     resource_mint_mmio, vmar_map, vmo_create_contiguous,
+ };
+ use kumo_virtio::blk::{
+-    acknowledge_interrupt, read_capacity, BlockQueue, DmaRegion, Op, Outcome, RegionLayout,
+-    QUEUE_SIZE,
++    acknowledge_interrupt, read_capacity, BlockQueue, Op, Outcome, RegionLayout, QUEUE_SIZE,
+ };
+-use kumo_virtio::pci::{Bootstrap, PciTransport, Window};
++use kumo_virtio::mapped::{Dma, PciWindow};
++use kumo_virtio::pci::{Bootstrap, PciTransport};
+ use kumo_virtio::{
+     activate_block_queue, ids, negotiate_writable_block, RegisterIo, SplitQueueMemory,
+ };
+@@ -63,30 +63,6 @@ impl RegisterIo for Mmio {
+     }
+ }
+ 
+-/// The mapped registers of a virtio PCI function; the transport keeps offsets inside them.
+-struct PciWindow(u64);
+-
+-macro_rules! window_access {
+-    ($($read:ident $write:ident $word:ty),*) => {
+-        $(
+-            fn $read(&mut self, offset: u32) -> $word {
+-                // SAFETY: `self.0` maps the function's registers (Device memory) for this process,
+-                // and `Bootstrap::decode` bounded every structure to that mapping.
+-                unsafe { ((self.0 + u64::from(offset)) as *const $word).read_volatile() }
+-            }
+-
+-            fn $write(&mut self, offset: u32, value: $word) {
+-                // SAFETY: as the read.
+-                unsafe { ((self.0 + u64::from(offset)) as *mut $word).write_volatile(value) }
+-            }
+-        )*
+-    };
+-}
+-
+-impl Window for PciWindow {
+-    window_access!(read8 write8 u8, read16 write16 u16, read32 write32 u32);
+-}
+-
+ enum Transport {
+     Mmio(Mmio),
+     Pci(PciTransport<PciWindow>),
+@@ -108,43 +84,6 @@ impl RegisterIo for Transport {
+     }
+ }
+ 
+-struct Dma {
+-    va: u64,
+-    phys: u64,
+-    len: usize,
+-}
+-
+-impl DmaRegion for Dma {
+-    fn device_addr(&self) -> u64 {
+-        self.phys
+-    }
+-
+-    fn write(&mut self, offset: usize, bytes: &[u8]) {
+-        assert!(offset + bytes.len() <= self.len);
+-        // SAFETY: inside this process's private DMA mapping; volatile so the device sees each
+-        // byte (the J539/J540 noalias lesson).
+-        for (i, b) in bytes.iter().enumerate() {
+-            unsafe { ((self.va + (offset + i) as u64) as *mut u8).write_volatile(*b) }
+-        }
+-    }
+-
+-    fn read(&mut self, offset: usize, out: &mut [u8]) {
+-        assert!(offset + out.len() <= self.len);
+-        for (i, b) in out.iter_mut().enumerate() {
+-            // SAFETY: as `write`.
+-            *b = unsafe { ((self.va + (offset + i) as u64) as *const u8).read_volatile() };
+-        }
+-    }
+-
+-    fn barrier(&mut self) {
+-        // Order DMA-visible accesses against each other and the doorbell (outer shareable).
+-        #[cfg(target_arch = "aarch64")]
+-        unsafe {
+-            core::arch::asm!("dmb osh", options(nostack, preserves_flags));
+-        }
+-    }
+-}
+-
+ struct Disk {
+     io: Transport,
+     mem: Dma,
+@@ -424,7 +363,8 @@ extern "C" fn main(
+     }
+     let mut io = match pci {
+         Some(boot) => Transport::Pci(PciTransport::new(
+-            PciWindow(MMIO_VA),
++            // SAFETY: the whole window was just mapped here, and `decode` checked the layout.
++            unsafe { PciWindow::new(MMIO_VA) },
+             boot.layout,
+             ids::BLOCK,
+         )),
+@@ -452,11 +392,8 @@ extern "C" fn main(
+     {
+         fail(b"drv-virtio-blk: DMA map failed\n");
+     }
+-    let mem = Dma {
+-        va: DMA_VA,
+-        phys,
+-        len: layout.total_len,
+-    };
++    // SAFETY: just mapped, private to this process, and used only through this value.
++    let mem = unsafe { Dma::new(DMA_VA, phys, layout.total_len) };
+     let active = match activate_block_queue(
+         &mut io,
+         negotiated,
+diff --git a/userland/servers/drv-virtio-console/Cargo.toml b/userland/servers/drv-virtio-console/Cargo.toml
+new file mode 100644
+index 00000000..7d164137
+--- /dev/null
++++ b/userland/servers/drv-virtio-console/Cargo.toml
+@@ -0,0 +1,22 @@
++[package]
++name = "drv-virtio-console"
++authors.workspace = true
++edition.workspace = true
++license.workspace = true
++version.workspace = true
++
++# The virtio console. The queue logic lives (and is host-tested) in kumo-virtio::console; this
++# binary is the syscall boundary.
++[[bin]]
++name = "drv-virtio-console"
++path = "src/main.rs"
++test = false
++bench = false
++doctest = false
++
++[dependencies]
++kumo-virtio = { path = "../../../lib/kumo-virtio" }
++
++[target.'cfg(any(target_arch = "aarch64", target_os = "none"))'.dependencies]
++kumo-rt = { path = "../../kumo-rt" }
++kumo-abi = { path = "../../../lib/kumo-abi" }
+diff --git a/userland/servers/drv-virtio-console/build.rs b/userland/servers/drv-virtio-console/build.rs
+new file mode 100644
+index 00000000..3c182dfd
+--- /dev/null
++++ b/userland/servers/drv-virtio-console/build.rs
+@@ -0,0 +1,23 @@
++//! AMD64 builds link this program as a fixed-address native KUMO image (PLAN/026 U3a): the x86
++//! user linker script and no PIE, as `hello` and Sora do. arm64 builds are untouched.
++use std::{env, path::PathBuf};
++
++fn main() {
++    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
++    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
++    if target_os == "none" && target_arch == "x86_64" {
++        let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
++        let mut linker = manifest.clone();
++        while !linker.join("kumo-user-x86.ld").exists() {
++            assert!(
++                linker.pop(),
++                "kumo-user-x86.ld not found above {}",
++                manifest.display()
++            );
++        }
++        let linker = linker.join("kumo-user-x86.ld");
++        println!("cargo:rustc-link-arg-bins=-T{}", linker.display());
++        println!("cargo:rustc-link-arg-bins=-no-pie");
++        println!("cargo:rerun-if-changed={}", linker.display());
++    }
++}
+diff --git a/userland/servers/drv-virtio-console/src/main.rs b/userland/servers/drv-virtio-console/src/main.rs
+new file mode 100644
+index 00000000..07a8af1a
+--- /dev/null
++++ b/userland/servers/drv-virtio-console/src/main.rs
+@@ -0,0 +1,171 @@
++#![no_std]
++#![no_main]
++//! `drv-virtio-console`: carries bytes between a virtio PCI console and Sora.
++//!
++//! The bootstrap channel first delivers one [`kumo_virtio::pci::Bootstrap`] frame with a Resource
++//! bounded to the console's register pages and one interrupt vector. After that it is the
++//! terminal: each message to Sora is input from the host, and each message from Sora is output.
++//!
++//! Neither side can make the other's data pile up here. Input Sora has no room for stays in the
++//! receive buffer it arrived in, and output the host has no room for stays in Sora's channel,
++//! whose bound Sora respects.
++
++use kumo_abi::{Errno, Handle, VmarFlags};
++use kumo_rt::{
++    channel_read_with_handle, channel_try_read_with_handle, channel_try_write, handle_close,
++    handle_koid, interrupt_complete, interrupt_create, interrupt_wait, port_bind, port_create,
++    port_unbind, port_wait, resource_mint_mmio, timer_create, vmar_map, vmo_create_contiguous,
++};
++use kumo_virtio::blk::acknowledge_interrupt;
++use kumo_virtio::console::{region_len, Console, BUFFER_LEN};
++use kumo_virtio::ids;
++use kumo_virtio::mapped::{Dma, PciWindow};
++use kumo_virtio::pci::{Bootstrap, PciTransport};
++
++kumo_rt::entry!(main);
++
++const REGISTERS_VA: u64 = kumo_rt::USER_WINDOW_BASE + 0x0000_0000_1100_0000;
++const DMA_VA: u64 = kumo_rt::USER_WINDOW_BASE + 0x0000_0000_1200_0000;
++/// How soon to offer Sora input again after its channel was full. Nothing signals that a reader
++/// made room.
++const RETRY_NS: u64 = 10_000_000;
++
++fn fail(message: &[u8]) -> ! {
++    let _ = kumo_rt::log_write(kumo_abi::sys::log_level::ERR, message);
++    kumo_rt::process_exit(1)
++}
++
++fn valid(raw: u64) -> Option<Handle> {
++    (raw != 0 && raw != u64::MAX).then_some(Handle(raw as u32))
++}
++
++fn map(vmo: Handle, va: u64, len: u64, flags: VmarFlags) -> bool {
++    vmar_map(
++        Handle(0),
++        vmo,
++        0,
++        va,
++        len,
++        (VmarFlags::READ | VmarFlags::WRITE | flags).0,
++    ) == 0
++}
++
++/// A one-shot timer bound to `port`, and its identity there.
++fn arm_retry(port: Handle) -> Option<(Handle, u64)> {
++    let timer = valid(timer_create(RETRY_NS))?;
++    if port_bind(port, timer) != 0 {
++        let _ = handle_close(timer);
++        return None;
++    }
++    Some((timer, handle_koid(timer)))
++}
++
++#[no_mangle]
++extern "C" fn main(_arg0: u64, bootstrap: u64) -> ! {
++    let sora = Handle(bootstrap as u32);
++    let mut frame = [0u8; Bootstrap::LEN];
++    let (n, raw) = channel_read_with_handle(sora, frame.as_mut_ptr(), frame.len());
++    let (Some(resource), Some(boot)) = (valid(raw), frame.get(..n).and_then(Bootstrap::decode))
++    else {
++        fail(b"drv-virtio-console: bad bootstrap\n");
++    };
++    let window = u64::from(boot.layout.len);
++    let Some(irq) = valid(interrupt_create(resource, boot.irq)) else {
++        fail(b"drv-virtio-console: interrupt create failed\n");
++    };
++    if !valid(resource_mint_mmio(resource, boot.layout.base, window))
++        .is_some_and(|registers| map(registers, REGISTERS_VA, window, VmarFlags::DEVICE))
++    {
++        fail(b"drv-virtio-console: register map failed\n");
++    }
++    let Ok(len) = region_len() else {
++        fail(b"drv-virtio-console: bad region layout\n");
++    };
++    let (dma, phys) = vmo_create_contiguous(len as u64);
++    if !valid(dma).is_some_and(|dma| map(dma, DMA_VA, len as u64, VmarFlags(0))) {
++        fail(b"drv-virtio-console: no DMA memory\n");
++    }
++    // SAFETY: both ranges were just mapped, for this process's whole life, and are used only
++    // through these two values; `decode` checked the layout against the window.
++    let (registers, mut mem) =
++        unsafe { (PciWindow::new(REGISTERS_VA), Dma::new(DMA_VA, phys, len)) };
++    let mut io = PciTransport::new(registers, boot.layout, ids::CONSOLE);
++
++    let Some(port) = valid(port_create()) else {
++        fail(b"drv-virtio-console: port create failed\n");
++    };
++    let irq_koid = handle_koid(irq);
++    if port_bind(port, irq) != 0 || port_bind(port, sora) != 0 {
++        fail(b"drv-virtio-console: port bind failed\n");
++    }
++    let Ok(mut console) = Console::start(&mut io, &mut mem) else {
++        fail(b"drv-virtio-console: device refused\n");
++    };
++    let _ = kumo_rt::log_write(
++        kumo_abi::sys::log_level::INFO,
++        b"drv-virtio-console: online\n",
++    );
++
++    let mut typed = [0u8; BUFFER_LEN];
++    let mut held: Option<(usize, usize)> = None;
++    let mut retry: Option<(Handle, u64)> = None;
++    let mut output = [0u8; BUFFER_LEN];
++    let (mut at, mut end) = (0, 0);
++    loop {
++        // The host's typing, to Sora.
++        loop {
++            if held.is_none() {
++                held = match console.receive(&mut mem, &mut typed) {
++                    Ok(input) => input,
++                    Err(_) => fail(b"drv-virtio-console: receive queue corrupt\n"),
++                };
++            }
++            let Some((slot, len)) = held else { break };
++            if len != 0 {
++                let status = channel_try_write(sora, &typed[..len]);
++                if status == Errno::ShouldWait.status() {
++                    retry = retry.or_else(|| arm_retry(port));
++                    break;
++                }
++                if status != 0 {
++                    kumo_rt::process_exit(0); // Sora closed the terminal
++                }
++            }
++            console.release(&mut io, &mut mem, slot);
++            held = None;
++        }
++
++        // Sora's output, to the host.
++        if console.reclaim(&mut mem).is_err() {
++            fail(b"drv-virtio-console: transmit queue corrupt\n");
++        }
++        while console.can_send() {
++            if at == end {
++                let Some((n, extra)) =
++                    channel_try_read_with_handle(sora, output.as_mut_ptr(), output.len())
++                else {
++                    break;
++                };
++                if let Some(extra) = valid(extra) {
++                    let _ = handle_close(extra);
++                }
++                if n == 0 || n > output.len() {
++                    kumo_rt::process_exit(0);
++                }
++                (at, end) = (0, n);
++            }
++            at += console.send(&mut io, &mut mem, &output[at..end]);
++        }
++
++        let source = port_wait(port);
++        if source == irq_koid {
++            // Unmask before looking at the queues, so a completion in between interrupts again.
++            interrupt_wait(irq);
++            acknowledge_interrupt(&mut io);
++            interrupt_complete(irq);
++        } else if let Some((timer, _)) = retry.take_if(|(_, koid)| *koid == source) {
++            let _ = port_unbind(port, timer);
++            let _ = handle_close(timer);
++        }
++    }
++}
+diff --git a/userland/sora/src/main.rs b/userland/sora/src/main.rs
+index b7b173d3..6126a81e 100644
+--- a/userland/sora/src/main.rs
++++ b/userland/sora/src/main.rs
+@@ -2126,7 +2126,58 @@ fn log_notice_dec(prefix: &[u8], mut value: u64) {
+ /// same ring it would otherwise narrate into, so its bookkeeping must not feed itself.
+ /// — TIMBERDOODLE
+ fn term(msg: &[u8]) {
+-    let _ = kumo_rt::debug_write(msg.as_ptr(), msg.len());
++    let _ = terminal_write(msg.as_ptr(), msg.len());
++}
++
++/// Sora's end of `drv-virtio-console`'s channel, or 0 without one: the host's typing comes in
++/// and terminal output goes out.
++static VIRTIO_CONSOLE: AtomicU32 = AtomicU32::new(0);
++/// The host stopped reading the virtio console, so output for it is dropped until it has room.
++static VIRTIO_CONSOLE_STALLED: AtomicBool = AtomicBool::new(false);
++/// How long one write waits for the host before output is dropped instead.
++const VIRTIO_CONSOLE_PATIENCE_NS: u64 = 1_000_000_000;
++
++/// Write to the terminal: the kernel's console, and the virtio console when there is one. The
++/// kernel log goes to the first alone.
++fn terminal_write(ptr: *const u8, len: usize) -> u64 {
++    let written = kumo_rt::debug_write(ptr, len);
++    if written <= len as u64 {
++        // SAFETY: the caller's buffer, as `debug_write` just read it.
++        virtio_console_write(unsafe { core::slice::from_raw_parts(ptr, written as usize) });
++    }
++    written
++}
++
++fn virtio_console_write(bytes: &[u8]) {
++    let channel = VIRTIO_CONSOLE.load(Ordering::Relaxed);
++    if channel == 0 || bytes.is_empty() {
++        return;
++    }
++    let mut deadline = None;
++    loop {
++        let status = kumo_rt::channel_try_write(Handle(channel), bytes);
++        if status == Errno::Ok.status() {
++            VIRTIO_CONSOLE_STALLED.store(false, Ordering::Relaxed);
++            return;
++        }
++        if status != Errno::ShouldWait.status() {
++            // The driver is gone; the kernel's console still works. The serve port may still
++            // watch this end, so it stays open.
++            VIRTIO_CONSOLE.store(0, Ordering::Relaxed);
++            warn(b"virtio: console driver ended\n");
++            return;
++        }
++        if VIRTIO_CONSOLE_STALLED.load(Ordering::Relaxed) {
++            return;
++        }
++        let now = kumo_rt::clock_get();
++        if now >= *deadline.get_or_insert(now + VIRTIO_CONSOLE_PATIENCE_NS) {
++            VIRTIO_CONSOLE_STALLED.store(true, Ordering::Relaxed);
++            warn(b"virtio: the host is not reading the console; dropping its output\n");
++            return;
++        }
++        kumo_rt::thread_yield();
++    }
+ }
+ 
+ /// Set when the serve loop is about to draw its first prompt (J559). Until then everything Sora
+@@ -2150,7 +2201,7 @@ fn debug_write(ptr: *const u8, len: usize) -> u64 {
+     let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+     if SERVING.load(Ordering::Relaxed) {
+         match BACKGROUND.load(Ordering::Relaxed) {
+-            0 => kumo_rt::debug_write(ptr, len),
++            0 => terminal_write(ptr, len),
+             level => kumo_rt::log_write(level, bytes),
+         }
+     } else {
+@@ -2186,7 +2237,7 @@ fn shell_write(ptr: *const u8, len: usize) -> u64 {
+     // Shell output is the terminal's even when a background wake draws it (a prompt after a
+     // ttyd restart or a login pause). — TEAL (J985_r52_001)
+     if SERVING.load(Ordering::Relaxed) {
+-        kumo_rt::debug_write(ptr, len)
++        terminal_write(ptr, len)
+     } else {
+         debug_write(ptr, len)
+     }
+@@ -6652,6 +6703,12 @@ extern "C" fn sora_main(
+                 port_bind(port, hid_kbd);
+             }
+         }
++        // The host's typing on a virtio console is a keyboard too.
++        let virtio_console = Handle(VIRTIO_CONSOLE.load(Ordering::Relaxed));
++        let virtio_console_koid = (virtio_console.0 != 0)
++            .then(|| handle_koid(virtio_console))
++            .filter(|&koid| koid != u64::MAX && port_bind(port, virtio_console) == 0)
++            .map(|koid| Handle(koid as u32));
+         if let Some(mouse) = mouse_input {
+             if mouse_koid != u64::MAX {
+                 port_bind(port, mouse);
+@@ -7238,11 +7295,16 @@ extern "C" fn sora_main(
+                 }
+             }
+             // keyboard handler — input only (keystrokes → ttyd → parsed command line)
+-            if source == kbd_k || (hid_kbd_koid != u64::MAX && source == hid_kbd_k) {
++            if source == kbd_k
++                || (hid_kbd_koid != u64::MAX && source == hid_kbd_k)
++                || virtio_console_koid == Some(source)
++            {
+                 // Typing: echo, login, and every command line's replies.
+                 BACKGROUND.store(0, Ordering::Relaxed);
+                 let input = if source == kbd_k {
+                     kbd
++                } else if virtio_console_koid == Some(source) {
++                    virtio_console
+                 } else {
+                     match hid_keyboard_input {
+                         Some(handle) => handle,
+@@ -8128,11 +8190,35 @@ fn eval_command(
+             // The kernel shell prints `unknown command`; the status says so too.
+             fail_status(127);
+         }
+-        channel_write(root, raw.as_ptr(), raw.len());
++        if VIRTIO_CONSOLE.load(Ordering::Relaxed) == 0 {
++            channel_write(root, raw.as_ptr(), raw.len());
++        } else if !kernel_shell(root, raw) {
++            fail_status(1);
++        }
+     }
+     true
+ }
+ 
++/// Have the kernel's shell run `line` and print its answer here: the kernel's own console is not
++/// the only terminal. False when the answer never came.
++fn kernel_shell(root: Handle, line: &[u8]) -> bool {
++    let request = [&kumo_abi::sys::SHELL_REPLY[..], line].concat();
++    if channel_write(root, request.as_ptr(), request.len()) != 0 {
++        return false;
++    }
++    let mut answer = [0u8; 256];
++    while let Some(n) = actor_read(root, &mut answer) {
++        if answer[..n] == kumo_abi::sys::SHELL_REPLY_END {
++            return true;
++        }
++        if n == 0 {
++            return false;
++        }
++        shell_write(answer.as_ptr(), n);
++    }
++    false
++}
++
+ /// Run a program with one self-terminating bootstrap startup message. stdout (a channel Sora
+ /// pumps to the console after the child exits) is always transferred; `argv` (when `Some`)
+ /// attaches a one-shot read-only argv VMO built from its slots, and `grant_initrd` additionally
+@@ -13337,11 +13423,24 @@ fn spawn_virtio_disk(initrd: Handle) {
+     #[cfg(target_arch = "x86_64")]
+     {
+         let rsdp = with_boot_info(|boot| boot.platform.acpi_rsdp).unwrap_or(0);
+-        if let Some((resource, bootstrap)) = virtio_pci::find_disk(root, rsdp) {
+-            if start_virtio_driver(initrd, resource, &bootstrap.encode()) {
+-                log(b"virtio: PCI block device; drv-virtio-blk serves /dev/disk5s1\n");
++        if let Some(bus) = virtio_pci::Bus::open(root, rsdp) {
++            if let Some((resource, bootstrap)) = bus.find(&virtio_pci::DISK) {
++                if start_virtio_disk(initrd, resource, &bootstrap.encode()) {
++                    log(b"virtio: PCI block device; drv-virtio-blk serves /dev/disk5s1\n");
++                }
++            }
++            if let Some((resource, bootstrap)) = bus.find(&virtio_pci::CONSOLE) {
++                if let Some(channel) = start_virtio_driver(
++                    initrd,
++                    kumo_abi::DRV_VIRTIO_CONSOLE_PATH,
++                    b"drv-virtio-console",
++                    resource,
++                    &bootstrap.encode(),
++                ) {
++                    VIRTIO_CONSOLE.store(channel.0, Ordering::Relaxed);
++                    log(b"virtio: PCI console; drv-virtio-console carries the terminal\n");
++                }
+             }
+-            return;
+         }
+     }
+     let Some(window) = board().and_then(|board| board.spec().virtio_mmio) else {
+@@ -13394,7 +13493,7 @@ fn spawn_virtio_disk(initrd: Handle) {
+     bootstrap[1..9].copy_from_slice(&page.to_le_bytes());
+     bootstrap[9..13].copy_from_slice(&((address - page) as u32).to_le_bytes());
+     bootstrap[13..17].copy_from_slice(&irq.to_le_bytes());
+-    if start_virtio_driver(initrd, resource, &bootstrap) {
++    if start_virtio_disk(initrd, resource, &bootstrap) {
+         log(b"virtio: block transport in slot ");
+         log_dec(u64::from(slot));
+         log(b"; drv-virtio-blk serves /dev/disk5s1\n");
+@@ -13402,12 +13501,34 @@ fn spawn_virtio_disk(initrd: Handle) {
+ }
+ 
+ /// Start `drv-virtio-blk` with `resource` and its `bootstrap` frame, as storage slot 5.
+-fn start_virtio_driver(initrd: Handle, resource: Handle, bootstrap: &[u8]) -> bool {
++fn start_virtio_disk(initrd: Handle, resource: Handle, bootstrap: &[u8]) -> bool {
++    let Some(control) = start_virtio_driver(
++        initrd,
++        kumo_abi::DRV_VIRTIO_BLK_PATH,
++        b"drv-virtio-blk",
++        resource,
++        bootstrap,
++    ) else {
++        return false;
++    };
++    STORAGE_CONTROLS[sora::VIRTIO_STORAGE].store(control.0, Ordering::Relaxed);
++    true
++}
++
++/// Start the driver at `path` and send it `resource` with its `bootstrap` frame. Returns Sora's
++/// end of the driver's channel.
++fn start_virtio_driver(
++    initrd: Handle,
++    path: &str,
++    name: &[u8],
++    resource: Handle,
++    bootstrap: &[u8],
++) -> Option<Handle> {
+     let (control_raw, driver_raw) = channel_create_pair();
+     if control_raw == u64::MAX || driver_raw == u64::MAX {
+         let _ = handle_close(resource);
+         log(b"virtio: control channel unavailable\n");
+-        return false;
++        return None;
+     }
+     let control = Handle(control_raw as u32);
+     if channel_write_with_handle(control, bootstrap.as_ptr(), bootstrap.len(), resource)
+@@ -13415,25 +13536,24 @@ fn start_virtio_driver(initrd: Handle, resource: Handle, bootstrap: &[u8]) -> bo
+     {
+         let _ = handle_close(resource);
+         log(b"virtio: driver bootstrap failed\n");
+-        return false;
++        return None;
+     }
+     let flags = (ProcessRunFlags::ASYNC | ProcessRunFlags::TRANSFER_ARG2).bits();
+     let mut kept = None;
+     if !run_elf_threads(
+         initrd,
+-        kumo_abi::DRV_VIRTIO_BLK_PATH.as_bytes(),
++        path.as_bytes(),
+         0,
+         driver_raw,
+         flags,
+-        b"drv-virtio-blk",
++        name,
+         0,
+         Some(&mut kept),
+     ) {
+         let _ = handle_close(control);
+-        return false;
++        return None;
+     }
+-    STORAGE_CONTROLS[sora::VIRTIO_STORAGE].store(control.0, Ordering::Relaxed);
+-    true
++    Some(control)
+ }
+ 
+ /// The work volume's VMO (SH8-b). Sora keeps its own handle, so the volume's bytes outlive the
+diff --git a/userland/sora/src/virtio_pci.rs b/userland/sora/src/virtio_pci.rs
+index 859da163..008d1089 100644
+--- a/userland/sora/src/virtio_pci.rs
++++ b/userland/sora/src/virtio_pci.rs
+@@ -1,7 +1,7 @@
+-//! amd64: find a virtio disk on PCI and hand it to `drv-virtio-blk`.
++//! amd64: find virtio devices on PCI and hand each to its driver.
+ //!
+ //! Configuration space is memory-mapped where ACPI's MCFG table says. Sora holds the root
+-//! Resource, so it reads the tables, scans bus 0 and programs MSI-X itself. The driver's whole
++//! Resource, so it reads the tables, scans bus 0 and programs MSI-X itself. A driver's whole
+ //! authority is the pages holding the virtio registers plus one interrupt vector: not
+ //! configuration space, and not the MSI-X table.
+ //!
+@@ -16,7 +16,7 @@ use kumo_pcie::function::{
+     COMMAND_MEMORY, CONFIG_LEN, DEVICES, FUNCTIONS,
+ };
+ use kumo_rt::{handle_close, resource_create_child, resource_mint_mmio, vmar_map, vmar_unmap};
+-use kumo_virtio::pci::{is_block, locate, Bootstrap, PciTransport, Window};
++use kumo_virtio::pci::{is_block, is_console, locate, Bootstrap, PciTransport, Window};
+ use kumo_virtio::{block, device_features, ids};
+ use niji_loader::acpi::mcfg::{find_segment, EcamWindow};
+ use niji_loader::acpi::{RootTable, Rsdp, SdtHeader, RSDP_V2_MIN_LEN, SDT_HEADER_LEN};
+@@ -144,55 +144,96 @@ fn find_ecam(root: Handle, rsdp: u64) -> Option<EcamWindow> {
+     })
+ }
+ 
+-/// The first writable modern block device on bus 0, routed to an MSI-X vector and ready for its
+-/// driver. The boot disk is a read-only virtio device too; it is reset and otherwise left alone.
+-pub fn find_disk(root: Handle, rsdp: u64) -> Option<(Handle, Bootstrap)> {
+-    let Some(ecam) = find_ecam(root, rsdp).filter(|ecam| ecam.start_bus == 0) else {
+-        crate::diag(b"virtio: no PCI configuration window (ACPI MCFG)\n");
+-        return None;
+-    };
+-    let Some(bus) = Mapped::new(root, ecam.base, BUS_LEN, CONFIG_VA, true) else {
+-        crate::log(b"virtio: PCI configuration map failed\n");
+-        return None;
+-    };
+-    for device in 0..DEVICES {
+-        for function in 0..FUNCTIONS {
+-            let mut io = Config {
+-                bus: &bus,
+-                page: page_offset(device, function),
+-            };
+-            debug_assert!(io.page + CONFIG_LEN <= BUS_LEN);
+-            let Some(found) = Function::read(&mut io) else {
+-                if function == 0 {
+-                    break;
+-                }
+-                continue;
+-            };
+-            if is_block(&found) {
+-                match prepare(root, &mut io, &found) {
+-                    Ok(ready) => return Some(ready),
+-                    Err(reason) => {
+-                        crate::diag(b"virtio: PCI 00:");
+-                        crate::diag_hex(u64::from(device));
+-                        crate::diag(b" skipped: ");
+-                        crate::diag(reason);
+-                        crate::diag(b"\n");
++/// What to look for, and the interrupt line its driver gets.
++pub struct Kind {
++    matches: fn(&Function) -> bool,
++    id: u32,
++    irq: u32,
++    /// Why a device offering these features will not do.
++    refuse: fn(u64) -> Option<&'static [u8]>,
++    missing: &'static [u8],
++}
++
++/// A writable disk. The boot disk is a read-only virtio device too; it is reset and otherwise
++/// left alone.
++pub const DISK: Kind = Kind {
++    matches: is_block,
++    id: ids::BLOCK,
++    irq: x86_msi::FIRST_VECTOR,
++    refuse: |features| (features & block::FEATURE_RO != 0).then_some(b"read-only disk"),
++    missing: b"virtio: no writable block device on PCI bus 0\n",
++};
++
++pub const CONSOLE: Kind = Kind {
++    matches: is_console,
++    id: ids::CONSOLE,
++    irq: x86_msi::FIRST_VECTOR + 1,
++    refuse: |_| None,
++    missing: b"virtio: no console on PCI bus 0\n",
++};
++
++/// Bus 0's configuration space, mapped for as long as this lives.
++pub struct Bus {
++    root: Handle,
++    config: Mapped,
++}
++
++impl Bus {
++    pub fn open(root: Handle, rsdp: u64) -> Option<Self> {
++        let Some(ecam) = find_ecam(root, rsdp).filter(|ecam| ecam.start_bus == 0) else {
++            crate::diag(b"virtio: no PCI configuration window (ACPI MCFG)\n");
++            return None;
++        };
++        let Some(config) = Mapped::new(root, ecam.base, BUS_LEN, CONFIG_VA, true) else {
++            crate::log(b"virtio: PCI configuration map failed\n");
++            return None;
++        };
++        Some(Self { root, config })
++    }
++
++    /// The first usable modern device of `kind`, routed to its MSI-X vector and ready for its
++    /// driver.
++    pub fn find(&self, kind: &Kind) -> Option<(Handle, Bootstrap)> {
++        for device in 0..DEVICES {
++            for function in 0..FUNCTIONS {
++                let mut io = Config {
++                    bus: &self.config,
++                    page: page_offset(device, function),
++                };
++                debug_assert!(io.page + CONFIG_LEN <= BUS_LEN);
++                let Some(found) = Function::read(&mut io) else {
++                    if function == 0 {
++                        break;
++                    }
++                    continue;
++                };
++                if (kind.matches)(&found) {
++                    match prepare(self.root, &mut io, &found, kind) {
++                        Ok(ready) => return Some(ready),
++                        Err(reason) => {
++                            crate::diag(b"virtio: PCI 00:");
++                            crate::diag_hex(u64::from(device));
++                            crate::diag(b" skipped: ");
++                            crate::diag(reason);
++                            crate::diag(b"\n");
++                        }
+                     }
+                 }
+-            }
+-            if function == 0 && !found.multifunction {
+-                break;
++                if function == 0 && !found.multifunction {
++                    break;
++                }
+             }
+         }
++        crate::diag(kind.missing);
++        None
+     }
+-    crate::diag(b"virtio: no writable block device on PCI bus 0\n");
+-    None
+ }
+ 
+ fn prepare(
+     root: Handle,
+     io: &mut Config<'_>,
+     function: &Function,
++    kind: &Kind,
+ ) -> Result<(Handle, Bootstrap), &'static [u8]> {
+     let msix = function.msix(io).ok_or(&b"no MSI-X"[..])?;
+     let layout = locate(io, function, Some(&msix)).map_err(|_| &b"unusable register layout"[..])?;
+@@ -206,19 +247,18 @@ fn prepare(
+     };
+     let features =
+         Mapped::new(root, layout.base, layout.len.into(), REGISTERS_VA, true).and_then(|mapped| {
+-            PciTransport::new(Registers(mapped), layout, ids::BLOCK).offered_features()
++            PciTransport::new(Registers(mapped), layout, kind.id).offered_features()
+         });
+     let refused: Option<&'static [u8]> = match features {
+         None => Some(b"registers do not answer"),
+         Some(bits) if bits & device_features::VERSION_1 == 0 => Some(b"legacy only"),
+-        Some(bits) if bits & block::FEATURE_RO != 0 => Some(b"read-only disk"),
+-        Some(_) => None,
++        Some(bits) => (kind.refuse)(bits),
+     };
+     if let Some(reason) = refused {
+         restore(io);
+         return Err(reason);
+     }
+-    let irq = x86_msi::FIRST_VECTOR;
++    let irq = kind.irq;
+     let (Some(entries), Some(resource)) = (
+         Mapped::new(root, table, msix.table_len(), MSIX_VA, true),
+         crate::syscall_handle(resource_create_child(
+diff --git a/xtask/src/main.rs b/xtask/src/main.rs
+index 9569c97e..a9e45111 100644
+--- a/xtask/src/main.rs
++++ b/xtask/src/main.rs
+@@ -2054,6 +2054,7 @@ fn build_x86_initrd(root: &Path) -> Result<Vec<u8>, String> {
+     let ttyd = build_x86_user_bin(root, "ttyd")?;
+     let drv_blk = build_x86_user_bin(root, "drv-blk")?;
+     let drv_virtio_blk = build_x86_user_bin(root, "drv-virtio-blk")?;
++    let drv_virtio_console = build_x86_user_bin(root, "drv-virtio-console")?;
+     let fatfs = build_x86_user_bin(root, "fatfs")?;
+     let redoxfsd = build_x86_user_bin(root, "redoxfsd")?;
+     let redoxprobe = if redoxprobe_wanted()? {
+@@ -2078,6 +2079,10 @@ fn build_x86_initrd(root: &Path) -> Result<Vec<u8>, String> {
+         (TTYD_PATH, ttyd.as_slice()),
+         (DRV_BLK_PATH, drv_blk.as_slice()),
+         (kumo_abi::DRV_VIRTIO_BLK_PATH, drv_virtio_blk.as_slice()),
++        (
++            kumo_abi::DRV_VIRTIO_CONSOLE_PATH,
++            drv_virtio_console.as_slice(),
++        ),
+         (FATFS_PATH, fatfs.as_slice()),
+         (kumo_abi::REDOXFSD_PATH, redoxfsd.as_slice()),
+         (FAT32_IMG_PATH, fat32_img.as_slice()),

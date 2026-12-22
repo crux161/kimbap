@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Phase 3 guest lane: amd64 KUMO stays up, answers on COM1 and uses a virtio disk.
+"""Phase 3 guest lane: amd64 KUMO stays up, serves its consoles and uses a virtio disk.
 
   build  Make a throwaway root password under --out (never printed), build KUMO's amd64
          image with it through KUMO_SHADOW, keep that staged ESP and a serving disk (serve.img,
          for KUMO_CONSOLE host images) under --out, and rebuild the normal image so the test account never reaches kumo-esp or the appliance.
-  test   Boot five guests under QEMU at once. `serve` carries `options = kumo.serve`: it must
+  test   Boot six guests under QEMU at once. `serve` carries `options = kumo.serve`: it must
          reach the login prompt, take a login and run commands, hold idle for --hold
          seconds, then still answer. `halt` has no option: it must still print the Phase 2
          marker, so the Phase 2 gate keeps its meaning. `disk` adds a FAT32 data disk: KUMO
@@ -12,10 +12,14 @@
          completions arriving as MSI-X messages. `rodisk` makes that disk read-only: KUMO
          must refuse it. `data` writes a 64 MiB pattern to a RedoxFS disk and is then killed.
          A second boot gets a disk rebuilt from only the writes QEMU saw before the last
-         flush, and must report the SHA-256 computed here from the seed.
+         flush, and must report the SHA-256 computed here from the seed. `vcon` adds a virtio
+         console and does everything there: log in, hold idle, and read a 64 KiB file back
+         byte for byte, with no kernel log in between. COM1 must share the session, and must
+         keep working while the host leaves the virtio console unread.
 
-Needs build/kumo-patches/0001 to 0004 applied to vendor/kumo, and mtools. Exit status 0 means
-every check passed. Transcripts land in --out/{serve,halt,disk,rodisk,data,data-after}.log.
+Needs build/kumo-patches/0001 to 0006 applied to vendor/kumo, and mtools. Exit status 0 means
+every check passed. Transcripts land in --out/{serve,halt,disk,rodisk,data,data-after,vcon}.log;
+vcon's COM1 is in vcon-com1.log.
 """
 import argparse
 import hashlib
@@ -23,6 +27,7 @@ import os
 import pty
 import re
 import secrets
+import select
 import shutil
 import socket
 import struct
@@ -45,7 +50,8 @@ DATA_BYTES = 64 << 20
 REDOX_MIB = 160  # room for the 64 MiB pattern and RedoxFS's copy-on-write garbage
 DATA_FILE = "/media/DISK/DATA.TXT"
 # QEMU's trace of a message with vector 0x32, the first of kumo_abi::sys::x86_msi.
-MSI_TRACE = re.compile(r"apic_deliver_irq .*\bvector 50\b")
+# The console gets the next vector, 0x33.
+MSI_TRACE = re.compile(r"apic_deliver_irq .*\bvector (50|51)\b")
 FIRMWARE = (
     (Path("/usr/share/OVMF/OVMF_CODE_4M.fd"), Path("/usr/share/OVMF/OVMF_VARS_4M.fd")),
     (Path("/opt/homebrew/share/qemu/edk2-x86_64-code.fd"), Path("/opt/homebrew/share/qemu/edk2-i386-vars.fd")),
@@ -112,15 +118,24 @@ def build(args):
         subprocess.run(["cargo", "xtask", "redoxfs-image", str(keep / "redox.img"), "--size", str(REDOX_MIB),
                         "--uuid", "kimbap data disk"], cwd=KUMO, check=True, capture_output=True)
         # For host images: the disk without its trailing zeros, and what it must hold later.
-        blank = (keep / "redox.img").read_bytes()
-        used = len(blank.rstrip(b"\0"))
-        (keep / "data-head.img").write_bytes(blank[:-(-used // 4096) * 4096])
+        size = write_head(keep / "redox.img", keep / "data-head.img")
         seed = secrets.randbits(64)
-        (keep / "pattern").write_text(f"{seed} {pattern_digest(seed)} {len(blank)}\n")
+        (keep / "pattern").write_text(f"{seed} {pattern_digest(seed)} {size}\n")
+        # The FAT32 disk and its file for the virtio-console check, the same way.
+        with tempfile.TemporaryDirectory() as temp:
+            (keep / "text").write_text(make_data_disk(Path(temp) / "text.img"))
+            write_head(Path(temp) / "text.img", keep / "text-head.img")
     finally:
         build_image()
     (args.out / "current").write_text(keep.name + "\n")
     print(f"build  test image in {keep}; normal image rebuilt in {STAGED}")
+
+
+def write_head(image, head):
+    """Copy a disk image without its trailing zeros; returns its full size."""
+    data = image.read_bytes()
+    head.write_bytes(data[:-(-len(data.rstrip(b"\0")) // 4096) * 4096])
+    return len(data)
 
 
 def make_data_disk(path):
@@ -196,19 +211,33 @@ def pattern_digest(seed):
     return digest.hexdigest()
 
 
+class Stream:
+    """One console of the guest: our end of a socket, and everything read from it."""
+
+    def __init__(self):
+        self.sock, self.theirs = socket.socketpair()
+        self.data, self.paused = b"", False
+
+
 class Guest:
-    def __init__(self, name, staged, options, out, work, extra=()):
+    def __init__(self, name, staged, options, out, work, extra=(), virtio_console=False):
         tree, disk, varstore = work / "esp", work / "esp.img", work / "vars.fd"
         make_disk(staged, options, tree, disk)
         code, template = next((pair for pair in FIRMWARE if pair[0].is_file()), (None, None))
         if not code:
             sys.exit("No OVMF firmware found; install QEMU's or run this lane in the builder.")
         shutil.copyfile(template, varstore)
-        self.log, self.data = out / f"{name}.log", b""
         self.trace = work / "trace.log"
-        ours, theirs = socket.socketpair()
-        self.sock = ours
-        self.sock.settimeout(0.1)
+        # `terminal` is where the checks type and read; the kernel log is always on COM1.
+        self.com1 = self.terminal = Stream()
+        self.logs = {out / f"{name}.log": self.com1}
+        if virtio_console:
+            self.terminal = Stream()
+            self.logs = {out / f"{name}.log": self.terminal, out / f"{name}-com1.log": self.com1}
+            extra = [*extra, "-device", "virtio-serial-pci,disable-legacy=on,max_ports=1",
+                     "-chardev", f"socket,id=hvc,fd={self.terminal.theirs.fileno()}",
+                     "-device", "virtconsole,chardev=hvc"]
+        self.streams = list(self.logs.values())
         self.qemu = subprocess.Popen([
             "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "1088", "-smp", "1",
             "-display", "none", "-vga", "std", "-no-reboot", "-monitor", "none", "-nic", "none",
@@ -216,20 +245,24 @@ class Guest:
             "-drive", f"if=pflash,format=raw,unit=1,file={varstore}",
             "-drive", f"if=none,id=esp,format=raw,readonly=on,file={disk}",
             "-device", "virtio-blk-pci,drive=esp,disable-legacy=on,bootindex=1",
-            "-chardev", f"socket,id=com1,fd={theirs.fileno()}", "-serial", "chardev:com1", *extra,
-        ], pass_fds=(theirs.fileno(),))
-        theirs.close()
+            "-chardev", f"socket,id=com1,fd={self.com1.theirs.fileno()}", "-serial", "chardev:com1", *extra,
+        ], pass_fds=[stream.theirs.fileno() for stream in self.streams])
+        for stream in self.streams:
+            stream.theirs.close()
+
+    @property
+    def data(self):
+        return self.terminal.data
 
     def read(self):
-        try:
-            self.data += self.sock.recv(65536)
-        except TimeoutError:
-            pass
+        open_ = {stream.sock: stream for stream in self.streams if not stream.paused}
+        for sock in select.select(list(open_), [], [], 0.1)[0]:
+            open_[sock].data += sock.recv(65536)
 
-    def wait(self, wanted, seconds, start=0, count=1):
-        end = time.monotonic() + seconds
+    def wait(self, wanted, seconds, start=0, on=None):
+        stream, end = on or self.terminal, time.monotonic() + seconds
         while time.monotonic() < end:
-            if self.data[start:].count(wanted) >= count:
+            if wanted in stream.data[start:]:
                 return True
             if self.qemu.poll() is not None:
                 return False
@@ -241,42 +274,52 @@ class Guest:
         while time.monotonic() < end:
             self.read()
 
-    def send(self, line):
+    def send(self, line, on=None):
         """Type one line; returns where its echo and output start in the transcript."""
-        start = len(self.data)
-        self.sock.sendall(line.encode() + b"\r")
+        stream = on or self.terminal
+        start = len(stream.data)
+        stream.sock.sendall(line.encode() + b"\r")
         return start
+
+    def messages(self, vector):
+        """How many MSI-X messages with this vector QEMU traced."""
+        return MSI_TRACE.findall(self.trace.read_text(errors="replace")).count(str(vector))
 
     def close(self):
         self.qemu.kill()
         self.qemu.wait()
-        self.sock.close()
-        self.log.write_bytes(self.data)
+        for path, stream in self.logs.items():
+            stream.sock.close()
+            path.write_bytes(stream.data)
 
 
 def login(guest, password):
-    yield "serve loop reached", guest.wait(LIVE_MARKER, 120)
+    yield "serve loop reached", guest.wait(LIVE_MARKER, 120, on=guest.com1)
     yield "login prompt", guest.wait(b"login: ", 30)
     start = guest.send("root")
     yield "password prompt", guest.wait(b"Password: ", 10, start)
     start = guest.send(password)
     # x86 KUMO ships no /bin/brush, so a login lands in the kumoza shell; this closes its prompt.
     yield "shell after login", guest.wait(PROMPT, 20, start)
-    yield "password not echoed", password.encode() not in guest.data
+    yield "password not echoed", not any(password.encode() in stream.data for stream in guest.streams)
 
 
 def alive(guest):
-    yield "no crash report", not any(mark in guest.data for mark in CRASHES)
+    yield "no crash report", not any(mark in guest.com1.data for mark in CRASHES)
     yield "QEMU still running", guest.qemu.poll() is None
+
+
+def echoes(guest, on=None):
+    """Run `echo` and wait for its output line. The echo of the typing starts with a prompt, and
+    on COM1 the kernel log can land inside it."""
+    token = "kimbap-" + secrets.token_hex(4)
+    return guest.wait(f"\n{token}\r".encode(), 10, guest.send(f"echo {token}", on), on=on)
 
 
 def serve_checks(guest, password, hold):
     yield from login(guest, password)
     for label in ("echo round trip", f"echo after {hold} s idle"):
-        token = "kimbap-" + secrets.token_hex(4)
-        start = guest.send(f"echo {token}")
-        # Once as the terminal's echo of the typing, once as the command's own output.
-        yield label, guest.wait(token.encode(), 10, start, count=2)
+        yield label, echoes(guest)
         if label == "echo round trip":
             guest.quiet(hold)
     yield from alive(guest)
@@ -295,7 +338,44 @@ def disk_checks(guest, password, hold):
     seen = re.findall(r"^([0-9A-F]{62})\r?$", output, re.M)
     yield f"file read back exactly ({len(seen)} of {len(lines)} lines)", seen == lines
     yield "no request waited for the driver's watchdog", b"request stalled" not in guest.data
-    messages = len(MSI_TRACE.findall(guest.trace.read_text(errors="replace")))
+    messages = guest.messages(50)
+    yield f"MSI-X messages delivered ({messages})", messages > 0
+    yield from alive(guest)
+
+
+def vcon_checks(guest, password, hold):
+    yield from login(guest, password)
+    yield "disk mounted", guest.wait(b"mounted on /media/DISK (fat32)", 20, on=guest.com1)
+    yield "echo round trip", echoes(guest)
+    guest.quiet(hold)
+    yield f"echo after {hold} s idle", echoes(guest)
+    guest.quiet(0.5)
+    start = guest.send(f"cat {DATA_FILE}")
+    wanted = f"cat {DATA_FILE}\r\n{guest.text}".replace("\r\n", "\n").replace("\n", "\r\n").encode()
+    end = guest.text.splitlines()[-1].encode() + b"\r\n"
+    yield "last line of the file read", guest.wait(end, 30, start)
+    yield "64 KiB read back byte for byte", guest.data[start:start + len(wanted)] == wanted
+    # The kernel answers these itself, and its own console is COM1.
+    yield "uptime answered", guest.wait(b"\nuptime ", 10, guest.send("uptime"))
+    start = guest.send("ps")
+    yield "ps answered", guest.wait(b" idle\r\n", 10, start)
+    yield "prompt after the answer", guest.wait(PROMPT, 5, guest.data.find(b" idle\r\n", start))
+    yield "kernel log only on COM1", b"virtio:" in guest.com1.data and b"virtio:" not in guest.data
+    guest.quiet(0.5)
+    there = len(guest.data)
+    here = guest.send("echo kimbap-shared", guest.com1)
+    yield "COM1 shares the session", (guest.wait(b"\nkimbap-shared\r", 10, here, on=guest.com1)
+                                      and guest.wait(b"\nkimbap-shared\r", 5, there))
+    guest.terminal.paused = True
+    # QEMU drops what a virtconsole's reader leaves unread, so the guest never sees a stall
+    # here. crosvm does wait for the reader: kimbap-console checks that on the NUC.
+    here = guest.send(f"cat {DATA_FILE}", guest.com1)
+    yield "COM1 works while the host ignores the virtio console", (
+        guest.wait(end, 30, here, on=guest.com1) and echoes(guest, guest.com1))
+    guest.terminal.paused = False
+    guest.quiet(1)
+    yield "virtio console works again once read", echoes(guest)
+    messages = guest.messages(51)
     yield f"MSI-X messages delivered ({messages})", messages > 0
     yield from alive(guest)
 
@@ -350,10 +430,10 @@ def data_lane(keep, password, args):
                     lambda work: (redox_disk(after), None))
 
 
-def lane(name, staged, options, checks, password, args, prepare=None):
+def lane(name, staged, options, checks, password, args, prepare=None, virtio_console=False):
     with tempfile.TemporaryDirectory() as temp:
         extra, text = prepare(Path(temp)) if prepare else ((), None)
-        guest = Guest(name, staged, options, args.out, Path(temp), extra)
+        guest = Guest(name, staged, options, args.out, Path(temp), extra, virtio_console)
         guest.text = text
         lines = []
         try:
@@ -380,6 +460,8 @@ def test(args):
                             lambda work: fat_disk(work, "readonly=off")),
                 pool.submit(lane, "rodisk", keep / "esp", "kumo.serve", rodisk_checks, password, args,
                             lambda work: fat_disk(work, "readonly=on")),
+                pool.submit(lane, "vcon", keep / "esp", "kumo.serve", vcon_checks, password, args,
+                            lambda work: fat_disk(work, "readonly=off"), True),
                 pool.submit(data_lane, keep, password, args)]
         ok = all([run.result() for run in runs])
     print("console PASS" if ok else "console FAIL")

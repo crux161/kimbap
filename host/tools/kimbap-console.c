@@ -1,6 +1,7 @@
-// Drive a serving KUMO guest's COM1 through a VMM's stdin and stdout.
+// Drive a serving KUMO guest's console: COM1 through a VMM's stdin and stdout,
+// or virtio-console through a host PTY.
 //
-//   kimbap-console [-x STEP LINE OUTPUT]... LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]
+//   kimbap-console [-p FILE] [-x STEP LINE OUTPUT]... LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]
 //
 // Starts COMMAND with pipes on stdin and stdout, logs in as root, runs a
 // command, leaves the guest idle for HOLD_SECONDS, then runs it again. The
@@ -9,9 +10,15 @@
 //
 // With -x, the guest runs each LINE instead, and must print OUTPUT.
 //
+// With -p, all of that happens on a PTY, whose path replaces each "@PTY@" in
+// ARG, and COM1 is only read. The guest must then print its /media/DISK/DATA.TXT
+// exactly as FILE has it, with no kernel log on the PTY, and COM1 must keep
+// working while nothing reads the PTY.
+//
 // Markers carry CLOCK_BOOTTIME, like kimbap-stamp: KIMBAP_CONSOLE_SERIAL for
-// each guest line, KIMBAP_CONSOLE_STEP for each check that passed, then
-// KIMBAP_CONSOLE_READY or KIMBAP_CONSOLE_FAILED, and KIMBAP_CONSOLE_EXIT.
+// each COM1 line, KIMBAP_CONSOLE_PTY for each PTY line, KIMBAP_CONSOLE_STEP for
+// each check that passed, then KIMBAP_CONSOLE_READY or KIMBAP_CONSOLE_FAILED,
+// and KIMBAP_CONSOLE_EXIT.
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <fcntl.h>
@@ -22,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -36,11 +44,20 @@ static const char *const crashes[] = {
     "TOWER: KERNEL PANIC", "x86: fatal exception", "MUREX userland ended",
 };
 
-static char seen[1 << 20];  // the whole transcript, always NUL-terminated
-static size_t used, printed;
+// One of the guest's consoles and its whole transcript, always NUL-terminated.
+struct console {
+    const char *marker;
+    int to_guest, from_guest;
+    size_t used, printed;
+    bool closed;
+    char seen[1 << 20];
+};
+static struct console com1 = { .marker = "KIMBAP_CONSOLE_SERIAL" };
+static struct console pty = { .marker = "KIMBAP_CONSOLE_PTY", .from_guest = -1 };
+static struct console *terminal = &com1;  // where the checks type and read
 static const char *label;
-static int to_guest, from_guest;
-static bool closed;
+static bool quiet;       // do not print guest lines
+static bool pty_unread;  // leave the PTY alone, as an absent user would
 
 static struct { const char *step, *line, *output; } runs[8];
 static int run_count;
@@ -61,70 +78,92 @@ static void stamp(const char *marker, const char *text)
     fflush(stdout);
 }
 
-static void print_lines(void)
+static void print_lines(struct console *c)
 {
     char *end;
-    while ((end = memchr(seen + printed, '\n', used - printed)) != NULL) {
-        size_t length = (size_t)(end - (seen + printed));
-        while (length && seen[printed + length - 1] == '\r')
+    while ((end = memchr(c->seen + c->printed, '\n', c->used - c->printed)) != NULL) {
+        size_t length = (size_t)(end - (c->seen + c->printed));
+        while (length && c->seen[c->printed + length - 1] == '\r')
             length--;
-        printf("KIMBAP_CONSOLE_SERIAL\t%.6f\t%s\t%.*s\n", now(), label, (int)length, seen + printed);
-        printed = (size_t)(end - seen) + 1;
+        if (!quiet)
+            printf("%s\t%.6f\t%s\t%.*s\n", c->marker, now(), label, (int)length, c->seen + c->printed);
+        c->printed = (size_t)(end - c->seen) + 1;
     }
     fflush(stdout);
 }
 
-// Take guest output for at most `seconds`; false once the guest side closed.
-static bool take(double seconds)
+static void take_from(struct console *c)
 {
-    struct pollfd fd = { .fd = from_guest, .events = POLLIN };
-    if (closed || used >= sizeof(seen) - 1)
-        return false;
-    int ready = poll(&fd, 1, seconds > 0 ? (int)(seconds * 1000) + 1 : 0);
-    if (ready <= 0)
-        return true;
-    ssize_t n = read(from_guest, seen + used, sizeof(seen) - 1 - used);
+    ssize_t n = read(c->from_guest, c->seen + c->used, sizeof(c->seen) - 1 - c->used);
     if (n <= 0) {
-        closed = true;
-        return false;
+        c->closed = true;
+        return;
     }
     // Guest NULs would hide the rest of the transcript from strstr.
     for (ssize_t i = 0; i < n; i++)
-        if (!seen[used + (size_t)i])
-            seen[used + (size_t)i] = ' ';
-    used += (size_t)n;
-    seen[used] = 0;
-    print_lines();
+        if (!c->seen[c->used + (size_t)i])
+            c->seen[c->used + (size_t)i] = ' ';
+    c->used += (size_t)n;
+    c->seen[c->used] = 0;
+    print_lines(c);
+}
+
+// Take guest output for at most `seconds`; false once the guest side closed or
+// a transcript is full.
+static bool take(double seconds)
+{
+    struct console *const all[] = { &com1, &pty };
+    struct pollfd fds[2];
+    for (int i = 0; i < 2; i++) {
+        if (all[i]->closed || all[i]->used >= sizeof(all[i]->seen) - 1)
+            return false;
+        fds[i] = (struct pollfd){ .fd = all[i]->from_guest, .events = POLLIN };
+    }
+    if (pty_unread)
+        fds[1].fd = -1;  // poll skips it
+    if (poll(fds, 2, seconds > 0 ? (int)(seconds * 1000) + 1 : 0) > 0)
+        for (int i = 0; i < 2; i++)
+            if (fds[i].revents)
+                take_from(all[i]);
+    return !com1.closed && !pty.closed;
+}
+
+static bool expect_on(struct console *c, const char *wanted, size_t start, double seconds)
+{
+    double end = now() + seconds;
+    while (!strstr(c->seen + start, wanted)) {
+        double left = end - now();
+        if (left <= 0 || !take(left < 0.1 ? left : 0.1))
+            return strstr(c->seen + start, wanted) != NULL;
+    }
     return true;
 }
 
-static bool expect(const char *wanted, int count, size_t start, double seconds)
+static bool expect(const char *wanted, size_t start, double seconds)
 {
-    double end = now() + seconds;
-    for (;;) {
-        const char *at = seen + start;
-        int found = 0;
-        while (found < count && (at = strstr(at, wanted)) != NULL) {
-            found++;
-            at += strlen(wanted);
-        }
-        if (found == count)
-            return true;
-        double left = end - now();
-        if (left <= 0 || !take(left < 0.1 ? left : 0.1))
-            return false;
-    }
+    return expect_on(terminal, wanted, start, seconds);
+}
+
+static void idle(double seconds)
+{
+    for (double end = now() + seconds; now() < end && take(0.1);)
+        ;
 }
 
 // Type one line; returns where its echo and output start in the transcript.
-static size_t type(const char *line)
+static size_t type_on(struct console *c, const char *line)
 {
     char out[256];
-    size_t start = used;
+    size_t start = c->used;
     int length = snprintf(out, sizeof(out), "%s\r", line);
-    if (length < 0 || (size_t)length >= sizeof(out) || write(to_guest, out, (size_t)length) != length)
-        closed = true;
+    if (length < 0 || (size_t)length >= sizeof(out) || write(c->to_guest, out, (size_t)length) != length)
+        c->closed = true;
     return start;
+}
+
+static size_t type(const char *line)
+{
+    return type_on(terminal, line);
 }
 
 // `uptime` answers "uptime 7.655 s"; the echo of the typing has no number.
@@ -133,7 +172,7 @@ static bool guest_uptime(double *guest, double *host)
     size_t start = type("uptime");
     double end = now() + 10;
     while (now() < end) {
-        for (const char *at = seen + start; (at = strstr(at, "uptime ")) != NULL; at += 7) {
+        for (const char *at = terminal->seen + start; (at = strstr(at, "uptime ")) != NULL; at += 7) {
             char *rest;
             if (isdigit((unsigned char)at[7])) {
                 *guest = strtod(at + 7, &rest);
@@ -149,35 +188,65 @@ static bool guest_uptime(double *guest, double *host)
     return false;
 }
 
+static bool echo_on(struct console *c, const char *token)
+{
+    char line[64], output[64];
+    snprintf(line, sizeof(line), "echo %s", token);
+    // The command's own line: the echo of the typing starts with a prompt, and
+    // on COM1 the kernel log can land inside it.
+    snprintf(output, sizeof(output), "\n%s\r", token);
+    return expect_on(c, output, type_on(c, line), 10);
+}
+
 static bool echo_round_trip(const char *token)
 {
-    char line[64];
-    snprintf(line, sizeof(line), "echo %s", token);
-    // Once as the echo of the typing, once as the command's output.
-    return expect(token, 2, type(line), 10);
+    return echo_on(terminal, token);
+}
+
+// `cat` must print the file as `text` has it, each newline as CR LF.
+static bool file_read_back(const char *text)
+{
+    size_t start = type("cat /media/DISK/DATA.TXT");
+    if (!expect("\n", start, 10))
+        return false;
+    const char *at = strchr(terminal->seen + start, '\n') + 1;
+    for (; *text; text++) {
+        if (*text == '\n') {
+            if (!expect("\r\n", (size_t)(at - terminal->seen), 10) || at[0] != '\r' || at[1] != '\n')
+                return false;
+            at += 2;
+        } else {
+            while (!*at)
+                if (!take(1) && !*at)
+                    return false;
+            if (*at++ != *text)
+                return false;
+        }
+    }
+    return true;
 }
 
 static const char *crash_report(void)
 {
     for (size_t i = 0; i < sizeof(crashes) / sizeof(crashes[0]); i++)
-        if (strstr(seen, crashes[i]))
+        if (strstr(com1.seen, crashes[i]))
             return "crash-report";
     return NULL;
 }
 
-static const char *run_checks(const char *password, double hold)
+static const char *run_checks(const char *password, double hold, const char *text)
 {
     double guest[2], host[2], end;
-    char text[96];
+    char clock[96];
 
 #define STEP(name, ok) do { if (!(ok)) return name; stamp("KIMBAP_CONSOLE_STEP", name); } while (0)
-    STEP("serving", expect(LIVE, 1, 0, 60));
-    STEP("login-prompt", expect("login: ", 1, 0, 20));
-    STEP("password-prompt", expect("Password: ", 1, type("root"), 10));
-    STEP("shell", expect(PROMPT, 1, type(password), 20));
-    STEP("password-not-echoed", strstr(seen, password) == NULL);
+    STEP("serving", expect_on(&com1, LIVE, 0, 60));
+    STEP("login-prompt", expect("login: ", 0, 20));
+    STEP("password-prompt", expect("Password: ", type("root"), 10));
+    STEP("shell", expect(PROMPT, type(password), 20));
+    STEP("password-not-echoed", !strstr(com1.seen, password) && !strstr(pty.seen, password));
     for (int i = 0; i < run_count; i++)
-        STEP(runs[i].step, expect(runs[i].output, 1, type(runs[i].line), 120));
+        STEP(runs[i].step, expect(runs[i].output, type(runs[i].line), 120));
     if (run_count)
         return crash_report();
     STEP("echo", echo_round_trip("kimbap-before-idle"));
@@ -188,15 +257,52 @@ static const char *run_checks(const char *password, double hold)
     STEP("echo-after-idle", echo_round_trip("kimbap-after-idle"));
     STEP("uptime-after-idle", guest_uptime(&guest[1], &host[1]));
     double passed = guest[1] - guest[0], real = host[1] - host[0];
-    snprintf(text, sizeof(text), "guest %.3f s, host %.3f s, ratio %.5f", passed, real, passed / real);
-    stamp("KIMBAP_CONSOLE_CLOCK", text);
+    snprintf(clock, sizeof(clock), "guest %.3f s, host %.3f s, ratio %.5f", passed, real, passed / real);
+    stamp("KIMBAP_CONSOLE_CLOCK", clock);
     STEP("clock", passed > real * (1 - CLOCK_TOLERANCE) && passed < real * (1 + CLOCK_TOLERANCE));
+    if (terminal == &pty) {
+        const char *mounted = "mounted on /media/DISK (fat32)";
+        STEP("disk-mounted", expect_on(&com1, mounted, 0, 20));
+        idle(0.5);
+        quiet = true;
+        bool same = file_read_back(text);
+        idle(0.5);
+        quiet = false;
+        STEP("file-read-back", same);
+        STEP("log-only-on-com1", strstr(com1.seen, "virtio:") && !strstr(pty.seen, "virtio:"));
+        STEP("com1-shares-session", echo_on(&com1, "kimbap-com1") &&
+             expect("\nkimbap-com1\r", 0, 5));
+        // The PTY alone holds about one such file for a reader. Print it until
+        // nothing more fits: KUMO must notice, say so on COM1 and carry on there.
+        char last[80];  // the file's last line, as the guest prints it
+        size_t length = strlen(text) - 1, start = com1.used;
+        while (length && text[length - 1] != '\n')
+            length--;
+        snprintf(last, sizeof(last), "%.*s\r\n", (int)strcspn(text + length, "\n"), text + length);
+        bool noticed = false;
+        pty_unread = quiet = true;
+        for (int i = 0; i < 4 && !noticed; i++) {
+            size_t file = type_on(&com1, "cat /media/DISK/DATA.TXT");
+            if (!expect_on(&com1, last, file, 20))
+                break;
+            noticed = strstr(com1.seen + start, "the host is not reading the console") != NULL;
+        }
+        quiet = false;
+        STEP("unread-pty-noticed", noticed);
+        STEP("com1-while-pty-unread", echo_on(&com1, "kimbap-unread"));
+        pty_unread = false;
+        quiet = true;
+        idle(1);
+        quiet = false;
+        STEP("pty-read-again", echo_round_trip("kimbap-reread"));
+    }
 #undef STEP
     return crash_report();
 }
 
 static void stop_guest(pid_t child, const char *socket)
 {
+    pty_unread = false;  // a VMM blocked on the PTY could not stop
     if (strcmp(socket, "-") != 0) {
         pid_t stopper = fork();
         if (stopper == 0) {
@@ -208,18 +314,66 @@ static void stop_guest(pid_t child, const char *socket)
         }
         int status;
         if (stopper > 0 && waitpid(stopper, &status, 0) == stopper && status == 0)
-            for (double end = now() + 5; now() < end && take(0.1);)
-                ;
+            idle(5);
     }
-    if (!closed)
+    if (!com1.closed)
         kill(child, SIGTERM);
+}
+
+// Open the host's end of a new PTY, and put its path in `path`. The guest's end
+// stays open here too, so the PTY outlives the VMM.
+static int open_pty(char *path, size_t size)
+{
+    struct termios mode;
+    int host = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (host < 0 || grantpt(host) || unlockpt(host) || ptsname_r(host, path, size))
+        return -1;
+    int guest = open(path, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (guest < 0 || tcgetattr(guest, &mode))
+        return -1;
+    cfmakeraw(&mode);  // KUMO does its own echo and line editing
+    return tcsetattr(guest, TCSANOW, &mode) ? -1 : host;
+}
+
+// `argument` with each "@PTY@" replaced by `path`.
+static char *with_path(char *argument, const char *path)
+{
+    for (char *at; (at = strstr(argument, "@PTY@")) != NULL;) {
+        char *longer;
+        if (asprintf(&longer, "%.*s%s%s", (int)(at - argument), argument, path, at + 5) < 0)
+            exit(2);
+        argument = longer;
+    }
+    return argument;
+}
+
+static char *read_file(const char *path)
+{
+    char *text = calloc(1, sizeof(com1.seen));
+    FILE *file = fopen(path, "r");
+    size_t length = file && text ? fread(text, 1, sizeof(com1.seen) - 1, file) : 0;
+    if (file)
+        fclose(file);
+    return length ? text : NULL;
 }
 
 int main(int argc, char **argv)
 {
     char password[128] = "", text[32];
+    char path[64], *wanted = NULL;
     int in[2], out[2], status;
 
+    if (argc > 2 && strcmp(argv[1], "-p") == 0) {
+        wanted = read_file(argv[2]);
+        pty.from_guest = pty.to_guest = open_pty(path, sizeof(path));
+        if (!wanted || pty.from_guest < 0) {
+            perror(wanted ? "kimbap-console: PTY" : argv[2]);
+            return 2;
+        }
+        terminal = &pty;
+        argc -= 2;
+        argv += 2;
+    }
     while (argc > 4 && strcmp(argv[1], "-x") == 0 && run_count < 8) {
         runs[run_count].step = argv[2];
         runs[run_count].line = argv[3];
@@ -228,7 +382,7 @@ int main(int argc, char **argv)
         argv += 4;
     }
     if (argc < 6) {
-        fprintf(stderr, "usage: kimbap-console [-x STEP LINE OUTPUT]... LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]\n");
+        fprintf(stderr, "usage: kimbap-console [-p FILE] [-x STEP LINE OUTPUT]... LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]\n");
         return 2;
     }
     label = argv[1];
@@ -243,6 +397,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "kimbap-console: no password or no pipes\n");
         return 2;
     }
+
+    for (int i = 5; wanted && i < argc; i++)
+        argv[i] = with_path(argv[i], path);
 
     fflush(stdout);
     pid_t child = fork();
@@ -260,11 +417,11 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);  // after the fork, so the guest keeps the default
     close(in[0]);
     close(out[1]);
-    to_guest = in[1];
-    from_guest = out[0];
+    com1.to_guest = in[1];
+    com1.from_guest = out[0];
 
     stamp("KIMBAP_CONSOLE_LAUNCH", NULL);
-    const char *failed = run_checks(password, atof(argv[3]));
+    const char *failed = run_checks(password, atof(argv[3]), wanted);
     if (failed)
         stamp("KIMBAP_CONSOLE_FAILED", failed);
     else

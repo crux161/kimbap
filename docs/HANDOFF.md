@@ -144,9 +144,9 @@ The console input is crosvm's own stdin (`--serial ...,stdin=true`), a pipe held
 
 The driver never gets configuration space or the MSI-X table. It does get bus mastering, and there is no IOMMU between it and guest memory. Read-only disks are skipped, which is how the boot ESP is left alone.
 
-`make kumo-console` now also boots a guest with a FAT32 data disk and one with that disk read-only. The first reads a 64 KiB random file back exactly, with MSI-X messages counted in QEMU's trace and no request waiting for the driver's 3 s watchdog. With interrupt delivery deliberately broken the lane fails. With every interrupt rerouted through the self-IPI it passes. Normal runs should not reach the self-IPI, because the driver has one request in flight at a time.
+`make kumo-console` also boots a guest with a FAT32 data disk and one with that disk read-only. The first reads a 64 KiB random file back exactly, with MSI-X messages counted in QEMU's trace and no request waiting for the driver's 3 s watchdog. With interrupt delivery deliberately broken the lane fails. With every interrupt rerouted through the self-IPI it passes. Normal runs should not reach the self-IPI, because the driver has one request in flight at a time.
 
-The arm64 MMIO path shares the changed driver, and KUMO's `scripts/redoxfs-smoke.py --persist` passes all five of its boots with `0004` applied.
+The arm64 MMIO path shares the changed driver, and KUMO's `scripts/redoxfs-smoke.py --persist` passes all five of its boots with `0004` to `0006` applied. That test needs the arm64 inputs a clean clone lacks (listed above).
 
 Limits: one disk, bus 0 only, one queue, and one vector. A device without MSI-X is skipped, and there is no INTx fallback.
 
@@ -169,12 +169,39 @@ What this does not prove: under crosvm the image is a file in the host's RAM (`/
 
 `redoxfsd` links with lld's default layout on x86. `kumo-user-x86.ld` names its own program headers, which drops the `PT_GNU_STACK` that carries its 256 KiB stack. Any other x86 server that needs more than the default stack will hit the same thing.
 
+### `virtio-console`
+
+`build/kumo-patches/0006-x86-virtio-console.patch` puts KUMO's terminal on a `virtio-console` as well as COM1. Both show the same session, and both accept typing. The kernel log and panics stay on COM1.
+
+| Piece | What it does |
+| --- | --- |
+| `kumo-virtio` `console.rs` | the receive and transmit queues, 16 buffers of 256 bytes each, tested on the host |
+| `drv-virtio-console` | carries bytes between the device and Sora. It gets the register pages and MSI-X vector `0x33`, nothing else |
+| `userland/sora/src/main.rs` | treats the device as one more keyboard, and copies terminal output to it |
+| `SHELL_REPLY` on the root channel | lets Sora print what the kernel's own shell answers (`uptime`, `ps`, `mem`, `help`). Those went only to COM1 before |
+
+On the host, `kimbap-console -p` opens a PTY and gives crosvm its path (`--serial type=file,hardware=virtio-console,...`). crosvm opens it before entering the jail. Startup mounts `devpts` for this check only.
+
+When nothing reads the PTY, KUMO waits up to 1 s for a write, warns on COM1, and drops output for the virtio console until there is room again. Linux buffers about 64 KiB in the PTY first.
+
+It passes under QEMU, and under jailed crosvm on the NUC in 3 of 3 AMT cold boots on 2026-12-21. Each boot logged in over the PTY, ran commands around 20 s of idle time, and read a 64 KiB file back byte for byte with no kernel log in it. The PTY was then left unread: KUMO warned, COM1 kept answering, and the PTY worked again once it was read. The guest clock stayed within 0.01% of the host's. As before, three boots are not a 10-run gate, so `phase1.py` prints `gate FAIL: 3/3`.
+
+Controls that fail as they should: a driver that never sends, one that never completes its interrupt, one that goes silent partway through, and a wrong copy of the expected file.
+
+QEMU cannot test the unread case: it silently discards output that a `virtconsole` reader leaves unread, so the guest never sees a stall. In one measurement 397 KB went to COM1 and 8 KB arrived. The QEMU lane checks only that COM1 keeps working.
+
+Limits:
+
+- *Program error messages still go only to COM1.* `cat`, `ls`, `wc`, `args`, `lua-repl` and others report failures with `DebugWrite`, which is the kernel's console. They need a stderr that Sora relays.
+- *It is not faster than COM1 yet.* Terminal output is written to both, so COM1 sets the pace. The slow echo of pasted input described above applies here too.
+- *One port, no resize.* `MULTIPORT` and `SIZE` are not negotiated.
+
 **Next slices, in order**
 
-1. **`virtio-console`, then TAP networking, then vsock and Baton,** one driver at a time as the roadmap says.
+1. **TAP networking, then vsock and Baton,** one driver at a time as the roadmap says.
 2. **The rest of the Phase 3 gate:** 30 minutes of I/O, and 10 poweroff and 10 reboot cycles, which first need `system_off` and `system_reset` on x86.
 
-Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines, `0004` is 1,970 and `0005` is 500.
+Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines, `0004` is 1,970, `0005` is 500 and `0006` is 1,900.
 
 ## Still open from Phase 2
 

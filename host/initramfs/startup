@@ -119,6 +119,39 @@ launch_console() {
     return 1
 }
 
+# Phase 3 virtio-console check, in the same test images: the console check again,
+# typed and read on a host PTY. The guest also prints a 64 KiB file from a FAT32
+# disk there, and must keep working on COM1 while the PTY goes unread.
+launch_vcon() {
+    label=$1
+    shift
+    if [ ! -d /dev/pts ]; then
+        /bin/busybox mkdir /dev/pts
+        /bin/busybox mount -t devpts -o mode=0600 devpts /dev/pts
+    fi
+    /bin/busybox cp /lib/kimbap/console/text-head.img /run/kumo-text.img
+    /bin/busybox truncate -s 67108864 /run/kumo-text.img
+    /bin/busybox cp /lib/kimbap/CROSVM_VARS.fd /run/console-vars.fd
+    if /bin/kimbap-console -p /lib/kimbap/console/text "vcon-$label" \
+        /lib/kimbap/console/password 20 "/run/vcon-$label.sock" \
+        /bin/crosvm --no-syslog run --cpus 1 --mem 1088 \
+        --bios /lib/kimbap/CROSVM_CODE.fd --pflash path=/run/console-vars.fd \
+        --block path=/lib/kimbap/console/serve.img,ro=true \
+        --block path=/run/kumo-text.img \
+        --socket "/run/vcon-$label.sock" \
+        --serial type=stdout,hardware=serial,num=1,stdin=true \
+        --serial type=file,hardware=virtio-console,num=1,path=@PTY@,input=@PTY@ "$@" 2> "/run/vcon-$label.err"; then
+        /bin/kimbap-stamp KIMBAP_VCON_READY "$label"
+        return 0
+    fi
+    count=0
+    while IFS= read -r line && [ "$count" -lt 40 ]; do
+        printf 'KIMBAP_CONSOLE_STDERR\t%s\t%s\n' "vcon-$label" "$line"
+        count=$((count + 1))
+    done < "/run/vcon-$label.err"
+    return 1
+}
+
 # Phase 3 data disk check, in the same test images: one guest writes a 64 MiB
 # pattern to a RedoxFS disk and flushes it, crosvm stops, and a second guest on
 # the same disk must read back the SHA-256 worked out when the image was built.
@@ -172,6 +205,8 @@ phase1() {
         launch_console sandboxed || launch_console unsandboxed --disable-sandbox || :
         launch_data sandboxed || launch_data unsandboxed --disable-sandbox || :
         /bin/busybox rm -f /run/kumo-data.img
+        launch_vcon sandboxed || launch_vcon unsandboxed --disable-sandbox || :
+        /bin/busybox rm -f /run/kumo-text.img
     fi
 }
 

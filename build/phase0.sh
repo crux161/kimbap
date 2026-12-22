@@ -191,7 +191,7 @@ build_busybox allnoconfig
     --enable MOUNT --enable POWEROFF \
     --enable REBOOT --enable KILL --enable CAT --enable LS --enable DMESG --enable MODPROBE --enable LSMOD \
     --enable INSMOD --enable RMMOD --enable FEATURE_MODUTILS_ALIAS --enable FEATURE_MODUTILS_SYMBOLS \
-    --enable CP --enable RM --enable TRUNCATE --enable GREP --enable READLINK --enable FEATURE_READLINK_FOLLOW \
+    --enable CP --enable MKDIR --enable RM --enable TRUNCATE --enable GREP --enable READLINK --enable FEATURE_READLINK_FOLLOW \
     --enable SLEEP --enable STTY --enable SYNC --enable TIMEOUT --enable UMOUNT --enable UNAME \
     --enable IFCONFIG --enable LONG_OPTS --enable WGET --enable FEATURE_WGET_LONG_OPTIONS \
     --set-str DEFAULT_MODULES_DIR /lib/modules --set-str DEFAULT_DEPMOD_FILE modules.dep
@@ -287,12 +287,13 @@ fi
 # throwaway root password, and that password (scripts/debug/kumo-console.py).
 if [ -n "${KUMO_CONSOLE:-}" ]; then
     [ -n "${KUMO_ESP:-}" ] || fail "KUMO_CONSOLE also needs KUMO_ESP"
-    for file in serve.img password pattern data-head.img; do
+    for file in serve.img password pattern data-head.img text text-head.img; do
         [ -f "$KUMO_CONSOLE/$file" ] ||
             fail "KUMO_CONSOLE $KUMO_CONSOLE has no $file; run kumo-console.py build"
     done
     install -D -m 0644 "$KUMO_CONSOLE/serve.img" "$stage/lib/kimbap/console/serve.img"
-    install -m 0644 "$KUMO_CONSOLE/pattern" "$KUMO_CONSOLE/data-head.img" "$stage/lib/kimbap/console/"
+    install -m 0644 "$KUMO_CONSOLE/pattern" "$KUMO_CONSOLE/data-head.img" \
+        "$KUMO_CONSOLE/text" "$KUMO_CONSOLE/text-head.img" "$stage/lib/kimbap/console/"
     install -m 0600 "$KUMO_CONSOLE/password" "$stage/lib/kimbap/console/password"
 fi
 python3 - "$stage" >> "$stage/initramfs.list" <<'PY'
