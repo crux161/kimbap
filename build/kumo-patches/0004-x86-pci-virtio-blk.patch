@@ -473,18 +473,19 @@ index 31685b5d..7b5b77ee 100644
  /// Unmarked arguments are copied into the child when they name handles. A
 diff --git a/lib/kumo-pcie/src/function.rs b/lib/kumo-pcie/src/function.rs
 new file mode 100644
-index 00000000..5ea959ae
+index 00000000..91ab82d4
 --- /dev/null
 +++ b/lib/kumo-pcie/src/function.rs
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,305 @@
 +//! Any PCI function through its ECAM configuration page: identity, BARs, the capability list and
 +//! MSI-X. [`crate::endpoint`] is the strict NVMe-only probe; this is what a bus scan uses.
 +
 +use crate::endpoint::{decode_bar, Bar, ConfigRead};
 +
-+/// Configuration writes, dword-wide like every ECAM access here.
++/// Configuration writes. Both registers written here are 16 bits wide and share a dword with
++/// something else, and crosvm ignores an MSI-X control write of any other width.
 +pub trait ConfigWrite: ConfigRead {
-+    fn write32(&mut self, offset: u16, value: u32);
++    fn write16(&mut self, offset: u16, value: u16);
 +}
 +
 +/// Bytes one function's configuration space spans in an ECAM window.
@@ -499,8 +500,8 @@ index 00000000..5ea959ae
 +const STATUS_CAPABILITIES: u32 = 1 << 20;
 +
 +const CAP_MSIX: u8 = 0x11;
-+const MSIX_ENABLE: u32 = 1 << 31;
-+const MSIX_FUNCTION_MASK: u32 = 1 << 30;
++const MSIX_ENABLE: u16 = 1 << 15;
++const MSIX_FUNCTION_MASK: u16 = 1 << 14;
 +
 +/// Where a function's page lies from the start of its bus, in an ECAM window.
 +pub const fn page_offset(device: u8, function: u8) -> u64 {
@@ -589,11 +590,10 @@ index 00000000..5ea959ae
 +    }
 +}
 +
-+/// Set and clear command-register bits; returns the register as it was. The status half is
-+/// write-one-to-clear, so it is written as zeros.
++/// Set and clear command-register bits; returns the register as it was.
 +pub fn update_command(io: &mut impl ConfigWrite, set: u16, clear: u16) -> u16 {
 +    let before = io.read32(COMMAND) as u16;
-+    io.write32(COMMAND, u32::from((before & !clear) | set));
++    io.write16(COMMAND, (before & !clear) | set);
 +    before
 +}
 +
@@ -612,7 +612,8 @@ index 00000000..5ea959ae
 +
 +    /// Route table entry 0 to `address`/`data` through `table` (dword `index` of the table), mask
 +    /// every other entry, and switch the function to MSI-X. The function stays masked while the
-+    /// table changes, so no half-written message can be sent.
++    /// table changes, so no half-written message can be sent. Entry 0 is unmasked last, once the
++    /// function is not: crosvm connects a vector only at that moment.
 +    pub fn enable_one(
 +        &self,
 +        io: &mut impl ConfigWrite,
@@ -620,16 +621,17 @@ index 00000000..5ea959ae
 +        address: u64,
 +        data: u32,
 +    ) {
-+        let control = io.read32(self.offset);
-+        io.write32(self.offset, control | MSIX_ENABLE | MSIX_FUNCTION_MASK);
++        let at = self.offset + 2;
++        let control = (io.read32(self.offset) >> 16) as u16;
++        io.write16(at, control | MSIX_ENABLE | MSIX_FUNCTION_MASK);
++        for entry in 0..usize::from(self.entries) {
++            table(entry * 4 + 3, 1);
++        }
 +        table(0, address as u32);
 +        table(1, (address >> 32) as u32);
 +        table(2, data);
-+        for entry in 1..usize::from(self.entries) {
-+            table(entry * 4 + 3, 1);
-+        }
++        io.write16(at, (control | MSIX_ENABLE) & !MSIX_FUNCTION_MASK);
 +        table(3, 0);
-+        io.write32(self.offset, (control | MSIX_ENABLE) & !MSIX_FUNCTION_MASK);
 +    }
 +}
 +
@@ -641,7 +643,7 @@ index 00000000..5ea959ae
 +
 +    struct Config {
 +        words: [u32; 64],
-+        writes: Vec<(u16, u32)>,
++        writes: Vec<(u16, u16)>,
 +    }
 +
 +    impl ConfigRead for Config {
@@ -651,9 +653,11 @@ index 00000000..5ea959ae
 +    }
 +
 +    impl ConfigWrite for Config {
-+        fn write32(&mut self, offset: u16, value: u32) {
++        fn write16(&mut self, offset: u16, value: u16) {
 +            self.writes.push((offset, value));
-+            self.words[usize::from(offset / 4)] = value;
++            let shift = u32::from(offset % 4) * 8;
++            let word = &mut self.words[usize::from(offset / 4)];
++            *word = *word & !(0xffff << shift) | u32::from(value) << shift;
 +        }
 +    }
 +
@@ -712,17 +716,70 @@ index 00000000..5ea959ae
 +        assert_eq!(table[7], 1);
 +        assert_eq!(
 +            io.writes,
-+            [(0x98, 0xc001_8411), (0x98, 0x8001_8411)],
++            [(0x9a, 0xc001), (0x9a, 0x8001)],
 +            "enabled and masked first, unmasked last"
 +        );
 +    }
 +
++    /// crosvm's rules (devices/src/pci/msix.rs): a vector is connected when its entry goes from
++    /// masked to unmasked while the function is enabled and unmasked, and never afterwards.
 +    #[test]
-+    fn a_command_update_never_clears_status() {
++    fn the_vector_is_connected_under_crosvms_rules() {
++        use core::cell::RefCell;
++
++        struct Model {
++            control: u16,
++            entry: [u32; 4],
++            connected: Option<[u32; 3]>,
++        }
++        struct Port<'m>(&'m RefCell<Model>);
++        impl ConfigRead for Port<'_> {
++            fn read32(&mut self, offset: u16) -> u32 {
++                assert_eq!(offset, 0x98);
++                u32::from(self.0.borrow().control) << 16 | 0x8411
++            }
++        }
++        impl ConfigWrite for Port<'_> {
++            fn write16(&mut self, offset: u16, value: u16) {
++                assert_eq!(offset, 0x9a);
++                self.0.borrow_mut().control = value;
++            }
++        }
++
++        let model = RefCell::new(Model {
++            control: 0,
++            entry: [0, 0, 0, 1],
++            connected: None,
++        });
++        let msix = Msix {
++            offset: 0x98,
++            entries: 1,
++            table_bar: 0,
++            table_offset: 0,
++        };
++        msix.enable_one(
++            &mut Port(&model),
++            |index, value| {
++                let mut model = model.borrow_mut();
++                let was_masked = model.entry[3] & 1 != 0;
++                model.entry[index] = value;
++                if was_masked && model.entry[3] & 1 == 0 && model.control >> 14 == 2 {
++                    model.connected = Some([model.entry[0], model.entry[1], model.entry[2]]);
++                }
++            },
++            0xfee0_0000,
++            0x32,
++        );
++        assert_eq!(model.borrow().connected, Some([0xfee0_0000, 0, 0x32]));
++    }
++
++    #[test]
++    fn a_command_update_leaves_status_alone() {
 +        let mut io = device();
 +        io.words[1] = 0xf910_0400;
 +        assert_eq!(update_command(&mut io, COMMAND_MEMORY, 0), 0x400);
 +        assert_eq!(io.writes, [(4, 0x0402)]);
++        assert_eq!(io.words[1] >> 16, 0xf910);
 +    }
 +}
 diff --git a/lib/kumo-pcie/src/lib.rs b/lib/kumo-pcie/src/lib.rs
@@ -1645,7 +1702,7 @@ index 6d417c75..b7b173d3 100644
  /// The work volume's VMO (SH8-b). Sora keeps its own handle, so the volume's bytes outlive the
 diff --git a/userland/sora/src/virtio_pci.rs b/userland/sora/src/virtio_pci.rs
 new file mode 100644
-index 00000000..d4664cbd
+index 00000000..859da163
 --- /dev/null
 +++ b/userland/sora/src/virtio_pci.rs
 @@ -0,0 +1,243 @@
@@ -1762,7 +1819,7 @@ index 00000000..d4664cbd
 +}
 +
 +impl ConfigWrite for Config<'_> {
-+    fn write32(&mut self, offset: u16, value: u32) {
++    fn write16(&mut self, offset: u16, value: u16) {
 +        self.bus.write(self.page + u64::from(offset), value);
 +    }
 +}

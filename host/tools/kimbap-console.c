@@ -1,11 +1,13 @@
 // Drive a serving KUMO guest's COM1 through a VMM's stdin and stdout.
 //
-//   kimbap-console LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]
+//   kimbap-console [-x STEP LINE OUTPUT]... LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]
 //
 // Starts COMMAND with pipes on stdin and stdout, logs in as root, runs a
 // command, leaves the guest idle for HOLD_SECONDS, then runs it again. The
 // guest's uptime is read on both sides of the idle time and compared with
 // CLOCK_BOOTTIME. SOCKET is crosvm's control socket for a clean stop.
+//
+// With -x, the guest runs each LINE instead, and must print OUTPUT.
 //
 // Markers carry CLOCK_BOOTTIME, like kimbap-stamp: KIMBAP_CONSOLE_SERIAL for
 // each guest line, KIMBAP_CONSOLE_STEP for each check that passed, then
@@ -39,6 +41,9 @@ static size_t used, printed;
 static const char *label;
 static int to_guest, from_guest;
 static bool closed;
+
+static struct { const char *step, *line, *output; } runs[8];
+static int run_count;
 
 static double now(void)
 {
@@ -152,6 +157,14 @@ static bool echo_round_trip(const char *token)
     return expect(token, 2, type(line), 10);
 }
 
+static const char *crash_report(void)
+{
+    for (size_t i = 0; i < sizeof(crashes) / sizeof(crashes[0]); i++)
+        if (strstr(seen, crashes[i]))
+            return "crash-report";
+    return NULL;
+}
+
 static const char *run_checks(const char *password, double hold)
 {
     double guest[2], host[2], end;
@@ -163,6 +176,10 @@ static const char *run_checks(const char *password, double hold)
     STEP("password-prompt", expect("Password: ", 1, type("root"), 10));
     STEP("shell", expect(PROMPT, 1, type(password), 20));
     STEP("password-not-echoed", strstr(seen, password) == NULL);
+    for (int i = 0; i < run_count; i++)
+        STEP(runs[i].step, expect(runs[i].output, 1, type(runs[i].line), 120));
+    if (run_count)
+        return crash_report();
     STEP("echo", echo_round_trip("kimbap-before-idle"));
     STEP("uptime", guest_uptime(&guest[0], &host[0]));
     for (end = now() + hold; now() < end;)
@@ -174,11 +191,8 @@ static const char *run_checks(const char *password, double hold)
     snprintf(text, sizeof(text), "guest %.3f s, host %.3f s, ratio %.5f", passed, real, passed / real);
     stamp("KIMBAP_CONSOLE_CLOCK", text);
     STEP("clock", passed > real * (1 - CLOCK_TOLERANCE) && passed < real * (1 + CLOCK_TOLERANCE));
-    for (size_t i = 0; i < sizeof(crashes) / sizeof(crashes[0]); i++)
-        if (strstr(seen, crashes[i]))
-            return "crash-report";
 #undef STEP
-    return NULL;
+    return crash_report();
 }
 
 static void stop_guest(pid_t child, const char *socket)
@@ -206,8 +220,15 @@ int main(int argc, char **argv)
     char password[128] = "", text[32];
     int in[2], out[2], status;
 
+    while (argc > 4 && strcmp(argv[1], "-x") == 0 && run_count < 8) {
+        runs[run_count].step = argv[2];
+        runs[run_count].line = argv[3];
+        runs[run_count++].output = argv[4];
+        argc -= 4;
+        argv += 4;
+    }
     if (argc < 6) {
-        fprintf(stderr, "usage: kimbap-console LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]\n");
+        fprintf(stderr, "usage: kimbap-console [-x STEP LINE OUTPUT]... LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]\n");
         return 2;
     }
     label = argv[1];

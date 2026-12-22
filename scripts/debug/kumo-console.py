@@ -1,27 +1,31 @@
 #!/usr/bin/env python3
-"""Phase 3 guest lane: amd64 KUMO stays up, answers on COM1 and reads a virtio disk.
+"""Phase 3 guest lane: amd64 KUMO stays up, answers on COM1 and uses a virtio disk.
 
   build  Make a throwaway root password under --out (never printed), build KUMO's amd64
          image with it through KUMO_SHADOW, keep that staged ESP and a serving disk (serve.img,
          for KUMO_CONSOLE host images) under --out, and rebuild the normal image so the test account never reaches kumo-esp or the appliance.
-  test   Boot four guests under QEMU at once. `serve` carries `options = kumo.serve`: it must
+  test   Boot five guests under QEMU at once. `serve` carries `options = kumo.serve`: it must
          reach the login prompt, take a login and run commands, hold idle for --hold
          seconds, then still answer. `halt` has no option: it must still print the Phase 2
          marker, so the Phase 2 gate keeps its meaning. `disk` adds a FAT32 data disk: KUMO
          must find it on PCI, mount it and read back a random file exactly, with the
          completions arriving as MSI-X messages. `rodisk` makes that disk read-only: KUMO
-         must refuse it.
+         must refuse it. `data` writes a 64 MiB pattern to a RedoxFS disk and is then killed.
+         A second boot gets a disk rebuilt from only the writes QEMU saw before the last
+         flush, and must report the SHA-256 computed here from the seed.
 
 Needs build/kumo-patches/0001 to 0004 applied to vendor/kumo, and mtools. Exit status 0 means
-every check passed. Transcripts land in --out/{serve,halt,disk,rodisk}.log.
+every check passed. Transcripts land in --out/{serve,halt,disk,rodisk,data,data-after}.log.
 """
 import argparse
+import hashlib
 import os
 import pty
 import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -38,6 +42,7 @@ LIVE_MARKER = b"x86_64 MUREX userland online: Sora serving; console live."
 CRASHES = (b"TOWER: KERNEL PANIC", b"x86: fatal exception", b"MUREX userland ended")
 PROMPT = "\u27c1".encode()
 DATA_BYTES = 64 << 20
+REDOX_MIB = 160  # room for the 64 MiB pattern and RedoxFS's copy-on-write garbage
 DATA_FILE = "/media/DISK/DATA.TXT"
 # QEMU's trace of a message with vector 0x32, the first of kumo_abi::sys::x86_msi.
 MSI_TRACE = re.compile(r"apic_deliver_irq .*\bvector 50\b")
@@ -98,11 +103,20 @@ def build(args):
     secret.touch(mode=0o600)
     secret.write_text(password)
     try:
-        build_image(KUMO_SHADOW=str(shadow))
+        build_image(KUMO_SHADOW=str(shadow), KUMO_REDOXPROBE="1")
         shutil.copytree(STAGED, keep / "esp")
         # The disk a host test image carries (KUMO_CONSOLE in build/phase0.sh).
         with tempfile.TemporaryDirectory() as temp:
             make_disk(keep / "esp", "kumo.serve", Path(temp) / "esp", keep / "serve.img")
+        # An empty RedoxFS disk; KUMO never formats one itself.
+        subprocess.run(["cargo", "xtask", "redoxfs-image", str(keep / "redox.img"), "--size", str(REDOX_MIB),
+                        "--uuid", "kimbap data disk"], cwd=KUMO, check=True, capture_output=True)
+        # For host images: the disk without its trailing zeros, and what it must hold later.
+        blank = (keep / "redox.img").read_bytes()
+        used = len(blank.rstrip(b"\0"))
+        (keep / "data-head.img").write_bytes(blank[:-(-used // 4096) * 4096])
+        seed = secrets.randbits(64)
+        (keep / "pattern").write_text(f"{seed} {pattern_digest(seed)} {len(blank)}\n")
     finally:
         build_image()
     (args.out / "current").write_text(keep.name + "\n")
@@ -120,8 +134,70 @@ def make_data_disk(path):
     return text
 
 
+def fat_disk(work, mode):
+    """QEMU arguments for a FAT32 data disk, and the text of the file on it."""
+    text = make_data_disk(work / "data.img")
+    return ["-drive", f"if=none,id=data,format=raw,file={work / 'data.img'},{mode}",
+            "-device", "virtio-blk-pci,drive=data,disable-legacy=on",
+            "-trace", "apic_deliver_irq", "-D", str(work / "trace.log")], text
+
+
+def redox_disk(image, log=None):
+    """QEMU arguments for a writable disk; `log` records its writes and flushes in order."""
+    args = ["-blockdev", f"driver=file,filename={image},node-name={'under' if log else 'data'}"]
+    if log:
+        log.touch()
+        args += ["-blockdev", f"driver=file,filename={log},node-name=log",
+                 "-blockdev", "driver=blklogwrites,file=under,log=log,node-name=data"]
+    return args + ["-device", "virtio-blk-pci,drive=data,disable-legacy=on"]
+
+
+def flushed_only(log, image):
+    """Apply the logged writes up to the last flush to `image`, as if the host then lost power.
+
+    QEMU's blklogwrites uses the dm-log-writes format. Returns (writes, flushes, bytes lost).
+    """
+    sector, entries, writes, flushes, lost = 512, [], 0, 0, 0
+    with log.open("rb") as source, image.open("r+b") as disk:
+        magic, version, count, sector = struct.unpack("<QQQI", source.read(28))
+        if not magic:  # QEMU writes the superblock at the first flush
+            return 0, 0, 0
+        if magic != 0x6A736677736872 or version != 1:
+            raise ValueError("not a dm-log-writes log")
+        at = sector
+        for _ in range(count):
+            source.seek(at)
+            start, sectors, flags, _ = struct.unpack("<QQQQ", source.read(32))
+            at += sector
+            if flags & 1:
+                for target, length, data in entries:
+                    source.seek(data)
+                    disk.seek(target)
+                    disk.write(source.read(length))
+                writes, flushes, entries = writes + len(entries), flushes + 1, []
+            if sectors and not flags & 4:
+                entries.append((start * sector, sectors * sector, at))
+                at += sectors * sector
+        lost = sum(length for _, length, _ in entries)
+    return writes, flushes, lost
+
+
+def pattern_digest(seed):
+    """SHA-256 of KUMO's 64 MiB pattern (userland/redoxprobe/src/pattern.rs), worked out here."""
+    mask, digest = (1 << 64) - 1, hashlib.sha256()
+    for start in range(0, DATA_BYTES // 8, 1 << 16):
+        words = []
+        for index in range(start, start + (1 << 16)):
+            x = (seed + (index + 1) * 0x9E3779B97F4A7C15) & mask
+            x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & mask
+            x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & mask
+            words.append(x ^ (x >> 31))
+        digest.update(struct.pack(f"<{len(words)}Q", *words))
+    return digest.hexdigest()
+
+
 class Guest:
-    def __init__(self, name, staged, options, out, work, data=None):
+    def __init__(self, name, staged, options, out, work, extra=()):
         tree, disk, varstore = work / "esp", work / "esp.img", work / "vars.fd"
         make_disk(staged, options, tree, disk)
         code, template = next((pair for pair in FIRMWARE if pair[0].is_file()), (None, None))
@@ -129,12 +205,7 @@ class Guest:
             sys.exit("No OVMF firmware found; install QEMU's or run this lane in the builder.")
         shutil.copyfile(template, varstore)
         self.log, self.data = out / f"{name}.log", b""
-        self.trace, extra = work / "trace.log", []
-        if data:
-            self.text = make_data_disk(work / "data.img")
-            extra = ["-drive", f"if=none,id=data,format=raw,file={work / 'data.img'},{data}",
-                     "-device", "virtio-blk-pci,drive=data,disable-legacy=on",
-                     "-trace", "apic_deliver_irq", "-D", str(self.trace)]
+        self.trace = work / "trace.log"
         ours, theirs = socket.socketpair()
         self.sock = ours
         self.sock.settimeout(0.1)
@@ -242,9 +313,48 @@ def halt_checks(guest, password, hold):
     yield "no serve loop without the option", LIVE_MARKER not in guest.data
 
 
-def lane(name, staged, options, checks, password, args, data=None):
+def probe(guest, command, name, digest):
+    start = guest.send(f"media redoxprobe {command}")
+    guest.wait(f"REDOXPROBE {name} ".encode(), 120, start)
+    guest.wait(b"\n", 5, guest.data.rfind(f"REDOXPROBE {name} ".encode()))
+    found = re.search(rf"REDOXPROBE {name} (.*)", guest.data[start:].decode(errors="replace"))
+    yield f"{name.lower()} reports the host's SHA-256", bool(found) and found[1].strip() == f"PASS sha256={digest}"
+    yield "no request waited for the driver's watchdog", b"request stalled" not in guest.data
+
+
+def data_checks(command, name, digest):
+    def checks(guest, password, hold):
+        yield from login(guest, password)
+        yield "RedoxFS disk mounted", guest.wait(b"redoxfsd: serving", 20)
+        yield from probe(guest, command, name, digest)
+        yield from alive(guest)
+    return checks
+
+
+def data_lane(keep, password, args):
+    seed = secrets.randbits(64)
+    digest = pattern_digest(seed)
     with tempfile.TemporaryDirectory() as temp:
-        guest = Guest(name, staged, options, args.out, Path(temp), data)
+        disk, after, log = (Path(temp) / name for name in ("disk.img", "after.img", "writes.log"))
+        shutil.copyfile(keep / "redox.img", disk)
+        shutil.copyfile(keep / "redox.img", after)
+        if not lane("data", keep / "esp", "kumo.serve", data_checks(f"fill {seed}", "FILL", digest), password, args,
+                    lambda work: (redox_disk(disk, log), None)):
+            return False
+        writes, flushes, lost = flushed_only(log, after)
+        if not flushes:
+            print("data   FAIL no flush reached the disk")
+            return False
+        print(f"data   ok   disk rebuilt from {writes} writes before the last of {flushes} flushes ({lost} bytes dropped)")
+        return lane("data-after", keep / "esp", "kumo.serve", data_checks("sum", "SUM", digest), password, args,
+                    lambda work: (redox_disk(after), None))
+
+
+def lane(name, staged, options, checks, password, args, prepare=None):
+    with tempfile.TemporaryDirectory() as temp:
+        extra, text = prepare(Path(temp)) if prepare else ((), None)
+        guest = Guest(name, staged, options, args.out, Path(temp), extra)
+        guest.text = text
         lines = []
         try:
             for label, ok in checks(guest, password, args.hold):
@@ -266,8 +376,11 @@ def test(args):
     with ThreadPoolExecutor() as pool:
         runs = [pool.submit(lane, "serve", keep / "esp", "kumo.serve", serve_checks, password, args),
                 pool.submit(lane, "halt", keep / "esp", None, halt_checks, password, args),
-                pool.submit(lane, "disk", keep / "esp", "kumo.serve", disk_checks, password, args, "readonly=off"),
-                pool.submit(lane, "rodisk", keep / "esp", "kumo.serve", rodisk_checks, password, args, "readonly=on")]
+                pool.submit(lane, "disk", keep / "esp", "kumo.serve", disk_checks, password, args,
+                            lambda work: fat_disk(work, "readonly=off")),
+                pool.submit(lane, "rodisk", keep / "esp", "kumo.serve", rodisk_checks, password, args,
+                            lambda work: fat_disk(work, "readonly=on")),
+                pool.submit(data_lane, keep, password, args)]
         ok = all([run.result() for run in runs])
     print("console PASS" if ok else "console FAIL")
     return 0 if ok else 1

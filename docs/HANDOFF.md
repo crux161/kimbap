@@ -55,7 +55,8 @@ Each of these cost a NUC boot to find. Keep the fixes.
 7. **Debian's Rust is too old.** trixie has rustc 1.85, and crosvm pins 1.88. Arm64 builders cross-compile, with `clang-19` linking build scripts on the host side.
 8. **Probe success does not prove VMM readiness.** The probe uses no IRQ chip, Unix sockets, or jail. Every crosvm failure above came after a clean `KIMBAP_KVM_READY`.
 9. **Static glibc and `dlsym` inside jails.** `getrandom` 0.3 resolves glibc's `getrandom` with `dlsym`. In the static crosvm this runs glibc's static-dlopen code inside the jailed virtio-rng process, whose seccomp policy kills it with SIGSYS the first time the guest asks for entropy. Here that was Nijigumo's `EFI_RNG_PROTOCOL` seed read. The build passes `--cfg getrandom_backend="linux_raw"`, so the crate makes the plain `getrandom` syscall. Expect the same class of failure from any other device that reaches libc through `dlsym`. The kernel has no audit support, so a seccomp kill shows only as `killed by signal 31` in crosvm's stderr, without the syscall number.
-10. **KUMO's console level.** Build KUMO with `KUMO_CONSOLE_LOGLEVEL=7`, as `cargo xtask x86-niji-smoke` does. At the default level the kernel checks and Sora's serving marker never reach COM1. The guest still boots, but `KIMBAP_KUMO_READY` never fires and every run times out.
+10. **crosvm's MSI-X rules.** crosvm ignores a write to the MSI-X message control register unless it is exactly 16 bits wide at offset 2. It connects a vector only when the table entry goes from masked to unmasked while the function is enabled and unmasked. QEMU accepts any width and order, so a driver can pass there and get no interrupts under crosvm. The signs are `invalid write to MSI-X Capability Structure` in crosvm's stderr and `drv-virtio-blk: request stalled 3 s` on COM1. `kumo-pcie` has a test that models these rules.
+11. **KUMO's console level.** Build KUMO with `KUMO_CONSOLE_LOGLEVEL=7`, as `cargo xtask x86-niji-smoke` does. At the default level the kernel checks and Sora's serving marker never reach COM1. The guest still boots, but `KIMBAP_KUMO_READY` never fires and every run times out.
 
 ## KUMO first light (Phase 2)
 
@@ -130,7 +131,7 @@ The console input is crosvm's own stdin (`--serial ...,stdin=true`), a pipe held
 - *The login shell is `kumoza`,* KUMO's recovery shell, because the x86 initrd has no `/bin/brush`. Accounts are locked unless the image is built with a shadow file (`cargo xtask passwd`, or `KUMO_SHADOW`).
 - *KUMO's own x86 checks are still red for older reasons.* `x86-smoke` expects `ABIv3`, and 21 kernel unit tests fail with `arch_x86_64`. Both are the same without `0003`.
 
-### PCI and `virtio-blk`, on QEMU only so far
+### PCI and `virtio-blk`
 
 `build/kumo-patches/0004-x86-pci-virtio-blk.patch` lets amd64 KUMO find a disk on PCI and mount it at `/media/DISK`.
 
@@ -147,14 +148,33 @@ The driver never gets configuration space or the MSI-X table. It does get bus ma
 
 The arm64 MMIO path shares the changed driver, and KUMO's `scripts/redoxfs-smoke.py --persist` passes all five of its boots with `0004` applied.
 
-Limits: one disk, bus 0 only, one queue, and one vector. A device without MSI-X is skipped, and there is no INTx fallback. Writing from the guest is untested.
+Limits: one disk, bus 0 only, one queue, and one vector. A device without MSI-X is skipped, and there is no INTx fallback.
+
+### The data disk
+
+`build/kumo-patches/0005-x86-redoxfs-data-disk.patch` puts `redoxfsd` in the amd64 initrd, so a RedoxFS disk mounts at `/media/DISK`. It also adds `redoxprobe fill <seed>` and `redoxprobe sum`. The first writes and flushes a 64 MiB pattern; the second reads the file back and prints its SHA-256 without being told the seed. `redoxprobe` is only in images built with `KUMO_REDOXPROBE=1`, which `make kumo-console` sets for its test image.
+
+RedoxFS was chosen over FAT32 because KUMO's FAT server takes 256 bytes per write and walks the cluster chain each time. `redoxfsd` takes up to 4 MiB per write, and each acknowledged write is a committed transaction.
+
+| Where | How the restart is made | Result |
+| --- | --- | --- |
+| QEMU (TCG) | QEMU is killed, then the disk is rebuilt from only the writes logged before the last flush | the host's SHA-256 comes back |
+| Jailed crosvm on the NUC | crosvm stops through its socket, then a new crosvm opens the same image | the host's SHA-256 comes back in 3 of 3 AMT cold boots on 2026-12-21, with no stalled request |
+
+On the NUC, filling took about 3.5 s and reading back about 1.9 s, both including the hashing. As with the console check, three boots are not a 10-run gate, so `phase1.py` prints `gate FAIL: 3/3`.
+
+Two controls fail as they should on QEMU: a driver that acknowledges flushes without sending them, and a disk that loses its last flushes.
+
+What this does not prove: under crosvm the image is a file in the host's RAM (`/run`), so the check covers a guest and VMM restart, not a host power cut. crosvm does turn each guest flush into `fdatasync` on the image (`device_virtio_block/src/asynchronous.rs`). The roadmap's flush requirement still has to be met by whatever storage the appliance finally uses. Until then the NUC's own drive is never opened.
+
+`redoxfsd` links with lld's default layout on x86. `kumo-user-x86.ld` names its own program headers, which drops the `PT_GNU_STACK` that carries its 256 KiB stack. Any other x86 server that needs more than the default stack will hit the same thing.
 
 **Next slices, in order**
 
-1. **Data disk.** Reading works (above). Still to do: attach a writable second disk under crosvm, then the 64 MiB pattern with a matching SHA-256 after flush and restart, on QEMU first and crosvm second. The amd64 initrd has no tool that writes such a pattern, so add one. Check first that KUMO finds an MCFG table under crosvm: its source publishes one, but nobody has booted `0004` there.
-2. **`virtio-console`, then TAP networking, then vsock and Baton,** one driver at a time as the roadmap says.
+1. **`virtio-console`, then TAP networking, then vsock and Baton,** one driver at a time as the roadmap says.
+2. **The rest of the Phase 3 gate:** 30 minutes of I/O, and 10 poweroff and 10 reboot cycles, which first need `system_off` and `system_reset` on x86.
 
-Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines and `0004` is 1,900.
+Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines, `0004` is 1,970 and `0005` is 500.
 
 ## Still open from Phase 2
 
