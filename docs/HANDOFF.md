@@ -237,7 +237,7 @@ With `-u UPLINK -r RESOLVER`, `kimbap-net` also lets the guest out through the h
 
 What may cross:
 
-- The guest can open connections to anything the host can reach. **That includes the LAN the host is on.** Whether an appliance should allow that is still to be decided.
+- The guest can open connections to anything the host can reach. **That includes the LAN the host is on.** The project owner decided on 2026-12-21 to leave this open at this stage. Look at it again if it becomes a security issue, for example once KUMO runs software nobody here trusts, or the appliance goes to other people.
 - Nothing on the uplink can open a connection to the guest.
 - From the host itself the guest gets DHCP, DNS and ping, and nothing else.
 - Only 10.77.0.2 gets out, always behind the host's address. Packets that belong to no connection are dropped, so they cannot leak the guest's own address.
