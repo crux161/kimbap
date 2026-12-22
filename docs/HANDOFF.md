@@ -21,7 +21,17 @@ Since 2026-12-22 `vendor/kumo` is a plain commit on KUMO's trunk (`stable/hid-ke
 | `0011` | `4e86038a` | finished processes give back their page tables and stack |
 | `0012` | `9d3c4b9e` | finished TCP connections are reused |
 
-The unpatched pin passes `make kumo-console`, `make kumo-debug` and `scripts/debug/baton-lab.py`, and its amd64 image builds from a clean clone. **It has not run on the NUC yet.** The NUC results below come from the patched tree.
+The unpatched pin passes `make kumo-console`, `make kumo-debug` and `scripts/debug/baton-lab.py`, and its amd64 image builds from a clean clone.
+
+**It passes on the NUC too**, in one AMT session on 2026-12-22 (`phase1.py nuc --runs 3 --cycles 2 --load 1800 --phase 2 --console`, image `010d42bb…`, all under the jailed crosvm):
+
+| Boots | Result |
+| --- | --- |
+| 3 cold boots with every check | 3 of 3. Sora 4.97 to 5.00 s after launch, KVM ready by 0.291 s |
+| 1 power-off and 1 reboot | both proven by the boot after them, with the 64 MiB intact |
+| 30 minutes of I/O | gate PASS, 308 rounds in 1,803 s, 11 lease renewals, guest RAM level at 103.3 MiB |
+
+`phase1.py` still prints `gate FAIL` for the first two, because those gates need 10 boots of each kind. The older NUC results below come from the patched tree. This image's host kernel and crosvm are byte-identical to those of the first 30-minute run.
 
 New KUMO work goes into the KUMO repository first. To move the pin, check out the new commit in `vendor/kumo`, rebuild the image, run `make kumo-console`, and commit the submodule.
 
@@ -373,7 +383,7 @@ Eight patterns take turns, so old data cannot pass for new. The host knows their
 | Host memory free | 30,031 to 30,053 MiB, level |
 | Guest RAM touched | 103.4 to 108.2 MiB (see below) |
 
-That image had patches `0001` to `0011`. **Still to do: repeat it with `0012`**, which so far has only run in QEMU. The guest's RAM should then stay level.
+That image had patches `0001` to `0011`. **Repeated with `0012` on 2026-12-22**, on KUMO's unpatched trunk: 308 rounds in 1,803 s, every digest right, and the guest's RAM stayed at 103.3 MiB from the first round to the last. A round took 5.90 s median, 6.20 s max.
 
 **What the check found: amd64 KUMO never gave back the page tables and the stack of a finished process.** The code that does it was compiled for AArch64 only. A small program cost 36 KiB, so a busy guest would have run out of memory in the end. KUMO patch `0011` fixes it. amd64 needs one step more than AArch64: the dying thread still runs on those tables, and the kernel is mapped through them too, so it moves to the kernel's own first. The gate therefore also fails when the guest's RAM (the VMM's `RssShmem`) grows by more than 8 MiB after the first tenth of the rounds.
 
