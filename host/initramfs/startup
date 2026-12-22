@@ -189,6 +189,32 @@ launch_data() {
     /bin/kimbap-stamp KIMBAP_DATA_READY "$label"
 }
 
+# Phase 3 network check, in the same test images: the guest gets a TAP on a
+# private bridge, and through it a lease, a DNS answer and an exact 4 MiB echo.
+launch_net() {
+    label=$1
+    shift
+    /bin/busybox cp /lib/kimbap/CROSVM_VARS.fd /run/console-vars.fd
+    if /bin/kimbap-net -e "$label" /bin/kimbap-console \
+        -x resolver "netpolicy dns 10.77.0.1 53 53 off" "dns server granted" \
+        -x reach "net netprobe reach host.kimbap 7 4096" "netprobe: reach PASS" \
+        "net-$label" /lib/kimbap/console/password 0 "/run/net-$label.sock" \
+        /bin/crosvm --no-syslog run --cpus 1 --mem 1088 \
+        --bios /lib/kimbap/CROSVM_CODE.fd --pflash path=/run/console-vars.fd \
+        --block path=/lib/kimbap/console/serve.img,ro=true \
+        --net tap-fd=@TAP@,mac=@MAC@ \
+        --socket "/run/net-$label.sock" \
+        --serial type=stdout,hardware=serial,num=1,stdin=true "$@" 2> "/run/net-$label.err"; then
+        return 0
+    fi
+    count=0
+    while IFS= read -r line && [ "$count" -lt 40 ]; do
+        printf 'KIMBAP_CONSOLE_STDERR\t%s\t%s\n' "net-$label" "$line"
+        count=$((count + 1))
+    done < "/run/net-$label.err"
+    return 1
+}
+
 phase1() {
     /bin/kimbap-stamp KIMBAP_INIT_READY
     if [ -c /dev/kvm ]; then
@@ -207,6 +233,7 @@ phase1() {
         /bin/busybox rm -f /run/kumo-data.img
         launch_vcon sandboxed || launch_vcon unsandboxed --disable-sandbox || :
         /bin/busybox rm -f /run/kumo-text.img
+        launch_net sandboxed || launch_net unsandboxed --disable-sandbox || :
     fi
 }
 

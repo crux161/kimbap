@@ -1,0 +1,2013 @@
+Phase 3: amd64 KUMO gets a network over virtio-net (apply after 0006).
+
+- kumo-virtio gains a host-tested network engine (one queue pair, no offload, the
+  device's own address required). The queue whose descriptors each own a buffer
+  moves out of the console into a shared module.
+- drv-virtio-net is a KNF1 frame provider for netstack, like the USB Ethernet
+  driver. Its bootstrap channel is Sora's admin channel. Frames netstack has no
+  credit for wait in the receive buffers, so bursts queue in the host.
+- Sora scans PCI bus 0 for a network device, gives it MSI-X vector 0x34, and then
+  defaults the network policy to DHCP: the addresses are the host's. The resolver
+  is still granted by `netpolicy dns`.
+- netstack and netprobe join the amd64 initrd. netstack now drains its frame
+  channel without blocking on amd64 too.
+- netprobe gains `reach <name> <port> [KiB]`: lease, lookup and an exact TCP echo
+  within 15 s.
+- netstack's resolver socket takes a whole receive window. It held four replies,
+  so four forged ones arriving together pushed out the valid one.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 53c535e5..44833287 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -72,6 +72,7 @@ members = [
+     "userland/servers/drv-thermal",
+     "userland/servers/drv-virtio-blk",
+     "userland/servers/drv-virtio-console",
++    "userland/servers/drv-virtio-net",
+     "userland/servers/fatfs",
+     "userland/servers/redoxfsd",
+     "userland/servers/identityd",
+diff --git a/lib/kumo-abi/src/initrd.rs b/lib/kumo-abi/src/initrd.rs
+index 5519fa30..4ecb8a01 100644
+--- a/lib/kumo-abi/src/initrd.rs
++++ b/lib/kumo-abi/src/initrd.rs
+@@ -47,6 +47,8 @@ pub const REDOXPROBE_PATH: &str = "bin/redoxprobe";
+ pub const DRV_VIRTIO_BLK_PATH: &str = "bin/drv-virtio-blk";
+ /// The virtio PCI console driver Sora starts on amd64.
+ pub const DRV_VIRTIO_CONSOLE_PATH: &str = "bin/drv-virtio-console";
++/// The virtio network driver, a frame provider for netstack.
++pub const DRV_VIRTIO_NET_PATH: &str = "bin/drv-virtio-net";
+ pub const FAT32_IMG_PATH: &str = "bin/fat32.img";
+ /// The identity service (PLAN/012): handed `/etc/passwd`, `/etc/group` and `/etc/shadow` as one
+ /// read-only bundle, it answers `verify` and `lookup` and is the only process that checks a
+diff --git a/lib/kumo-abi/src/lib.rs b/lib/kumo-abi/src/lib.rs
+index 7b22a819..27622ff3 100644
+--- a/lib/kumo-abi/src/lib.rs
++++ b/lib/kumo-abi/src/lib.rs
+@@ -25,13 +25,14 @@ pub use initrd::{
+     entries, entry_paths, entry_table_bytes, find_entry, find_file, InitrdEntry, InitrdError,
+     InitrdFile, ACTORCALL_PATH, ARGS_PATH, AUTOEXEC_PATH, BMP_VIEW_PATH, BRUSH_PATH, CAT_PATH,
+     DRV_BLK_PATH, DRV_FB_PATH, DRV_GPU_PATH, DRV_I2C_HID_PATH, DRV_NVME_PATH, DRV_SERIAL_PATH,
+-    DRV_THERMAL_PATH, DRV_VIRTIO_BLK_PATH, DRV_VIRTIO_CONSOLE_PATH, DRV_XHCI_PATH, FAT32_IMG_PATH,
+-    FATFS_PATH, GFX_CLIENT_PATH, GFX_HOLD_PATH, GFX_KEYS_PATH, GPU_CONTAIN_CLIENT_PATH,
+-    GPU_CONTAIN_SERVER_PATH, GPU_LANE_PATH, GROUP_PATH, HELLO_PATH, HOSTNAME_PATH, IDENTITYD_PATH,
+-    INITRD_HEADER_LEN, INITRD_MAX_ENTRIES, INITRD_TABLE_MAX, KILO_PATH, LS_PATH, LUA_REPL_PATH,
+-    NETPROBE_PATH, NETSTACK_PATH, PASSWD_PATH, PAYLOADD_PATH, PAYLOAD_PIN_PATH, REDOXFSD_PATH,
+-    REDOXPROBE_PATH, RELIBC_SMOKE_PATH, SHADOW_PATH, SORA_INIT_PATH, STD_SMOKE_PATH,
+-    SVC_HEALTH_PATH, SYSCTL_CONF_PATH, THREADS_PATH, TTYD_PATH, WC_PATH,
++    DRV_THERMAL_PATH, DRV_VIRTIO_BLK_PATH, DRV_VIRTIO_CONSOLE_PATH, DRV_VIRTIO_NET_PATH,
++    DRV_XHCI_PATH, FAT32_IMG_PATH, FATFS_PATH, GFX_CLIENT_PATH, GFX_HOLD_PATH, GFX_KEYS_PATH,
++    GPU_CONTAIN_CLIENT_PATH, GPU_CONTAIN_SERVER_PATH, GPU_LANE_PATH, GROUP_PATH, HELLO_PATH,
++    HOSTNAME_PATH, IDENTITYD_PATH, INITRD_HEADER_LEN, INITRD_MAX_ENTRIES, INITRD_TABLE_MAX,
++    KILO_PATH, LS_PATH, LUA_REPL_PATH, NETPROBE_PATH, NETSTACK_PATH, PASSWD_PATH, PAYLOADD_PATH,
++    PAYLOAD_PIN_PATH, REDOXFSD_PATH, REDOXPROBE_PATH, RELIBC_SMOKE_PATH, SHADOW_PATH,
++    SORA_INIT_PATH, STD_SMOKE_PATH, SVC_HEALTH_PATH, SYSCTL_CONF_PATH, THREADS_PATH, TTYD_PATH,
++    WC_PATH,
+ };
+ pub use object::{Handle, KoId, ObjectKind, Rights, Signals, INVALID_HANDLE};
+ pub use sys::{
+diff --git a/lib/kumo-virtio/src/buffers.rs b/lib/kumo-virtio/src/buffers.rs
+new file mode 100644
+index 00000000..82060c6b
+--- /dev/null
++++ b/lib/kumo-virtio/src/buffers.rs
+@@ -0,0 +1,345 @@
++//! A split queue whose descriptors each own a fixed buffer, for devices that stream messages one
++//! way per queue (console, network) instead of answering requests.
++//!
++//! Descriptor `i` always names buffer `i`, so a buffer is either posted to the device or the
++//! driver's, and a bit per buffer says which. The rings and the buffers after them are one
++//! physically contiguous span of the driver's [`DmaRegion`].
++
++use crate::blk::DmaRegion;
++use crate::{
++    enable_queue, ActiveSplitQueue, Error, NegotiatedFeatures, RegisterIo, SplitDescriptor,
++    SplitQueueLayout, SplitQueueMemory, SPLIT_QUEUE_ALIGN,
++};
++
++const PAGE: usize = SPLIT_QUEUE_ALIGN as usize;
++
++/// How many buffers a queue has, at most 32, and how long each is.
++#[derive(Clone, Copy)]
++pub(crate) struct Shape {
++    pub buffers: u16,
++    pub buffer_len: usize,
++}
++
++impl Shape {
++    fn rings(self) -> Result<usize, Error> {
++        let rings = SplitQueueLayout::new(self.buffers, SPLIT_QUEUE_ALIGN)?.total_len;
++        Ok((rings as usize).next_multiple_of(PAGE))
++    }
++
++    /// Bytes of the region one queue takes, in whole pages.
++    pub fn span(self) -> Result<usize, Error> {
++        let buffers = usize::from(self.buffers) * self.buffer_len;
++        Ok(self.rings()? + buffers.next_multiple_of(PAGE))
++    }
++}
++
++/// One queue whose descriptors each own a fixed buffer.
++pub(crate) struct BufferQueue {
++    queue: ActiveSplitQueue,
++    /// Where this queue's rings start in the region.
++    base: usize,
++    buffers: usize,
++    buffer_len: usize,
++    device_writes: bool,
++    avail_idx: u16,
++    used_seen: u16,
++    /// Bit `i`: the device has buffer `i`.
++    pub posted: u32,
++}
++
++impl BufferQueue {
++    /// Enable queue `index` for messages from the device, with its span at `base` in `mem`.
++    pub fn receive(
++        io: &mut impl RegisterIo,
++        mem: &impl DmaRegion,
++        negotiated: NegotiatedFeatures,
++        index: u16,
++        base: usize,
++        shape: Shape,
++    ) -> Result<Self, Error> {
++        Self::enable(io, mem, negotiated, index, base, shape, true)
++    }
++
++    /// Enable queue `index` for messages to the device, with its span at `base` in `mem`.
++    pub fn transmit(
++        io: &mut impl RegisterIo,
++        mem: &impl DmaRegion,
++        negotiated: NegotiatedFeatures,
++        index: u16,
++        base: usize,
++        shape: Shape,
++    ) -> Result<Self, Error> {
++        Self::enable(io, mem, negotiated, index, base, shape, false)
++    }
++
++    fn enable(
++        io: &mut impl RegisterIo,
++        mem: &impl DmaRegion,
++        negotiated: NegotiatedFeatures,
++        index: u16,
++        base: usize,
++        shape: Shape,
++        device_writes: bool,
++    ) -> Result<Self, Error> {
++        debug_assert!(shape.buffers <= 32);
++        let rings = shape.rings()?;
++        let queue = enable_queue(
++            io,
++            negotiated,
++            index,
++            SplitQueueMemory {
++                device_addr: mem.device_addr() + base as u64,
++                len: rings as u64,
++                preferred_size: shape.buffers,
++            },
++        )?;
++        Ok(Self {
++            queue,
++            base,
++            buffers: base + rings,
++            buffer_len: shape.buffer_len,
++            device_writes,
++            avail_idx: 0,
++            used_seen: 0,
++            posted: 0,
++        })
++    }
++
++    /// Where buffer `slot` starts in the region.
++    pub fn buffer(&self, slot: usize) -> usize {
++        self.buffers + slot * self.buffer_len
++    }
++
++    /// A buffer the device does not have.
++    pub fn free(&self) -> Option<usize> {
++        let slot = self.posted.trailing_ones() as usize;
++        (slot < usize::from(self.queue.layout.queue_size)).then_some(slot)
++    }
++
++    /// Give buffer `slot` to the device. The caller notifies it.
++    pub fn post(&mut self, mem: &mut impl DmaRegion, slot: usize, len: usize) {
++        debug_assert!(self.posted & 1 << slot == 0 && len <= self.buffer_len);
++        let layout = self.queue.layout;
++        let mut desc = SplitDescriptor::new(
++            mem.device_addr() + self.buffer(slot) as u64,
++            len as u32,
++            0,
++            0,
++        );
++        if self.device_writes {
++            desc = desc.writable();
++        }
++        let table = self.base + layout.desc_offset as usize;
++        mem.write(table + slot * SplitDescriptor::ENCODED_LEN, &desc.encode());
++        let avail = self.base + layout.avail_offset as usize;
++        let entry = usize::from(self.avail_idx % layout.queue_size);
++        mem.write(avail + 4 + entry * 2, &(slot as u16).to_le_bytes());
++        mem.barrier();
++        self.avail_idx = self.avail_idx.wrapping_add(1);
++        mem.write(avail + 2, &self.avail_idx.to_le_bytes());
++        mem.barrier();
++        self.posted |= 1 << slot;
++    }
++
++    /// The next buffer the device is done with, and how many bytes it wrote there.
++    pub fn take(&mut self, mem: &mut impl DmaRegion) -> Result<Option<(usize, usize)>, Error> {
++        let layout = self.queue.layout;
++        let used = self.base + layout.used_offset as usize;
++        let mut idx = [0; 2];
++        mem.read(used + 2, &mut idx);
++        if u16::from_le_bytes(idx) == self.used_seen {
++            return Ok(None);
++        }
++        mem.barrier();
++        let entry = usize::from(self.used_seen % layout.queue_size);
++        let mut elem = [0; 8];
++        mem.read(used + 4 + entry * 8, &mut elem);
++        let slot = u32::from_le_bytes([elem[0], elem[1], elem[2], elem[3]]);
++        let len = u32::from_le_bytes([elem[4], elem[5], elem[6], elem[7]]) as usize;
++        if slot >= u32::from(layout.queue_size)
++            || self.posted & 1 << slot == 0
++            || len > self.buffer_len
++        {
++            return Err(Error::UsedRingInvalid);
++        }
++        self.used_seen = self.used_seen.wrapping_add(1);
++        self.posted &= !(1 << slot);
++        Ok(Some((slot as usize, len)))
++    }
++}
++
++/// A device to test drivers against.
++#[cfg(test)]
++pub(crate) mod fake {
++    extern crate std;
++    use super::*;
++    use crate::{device_status, mmio, split_ring};
++    use std::cell::RefCell;
++    use std::rc::Rc;
++    use std::vec::Vec;
++
++    const BASE: u64 = 0x4_0000_0000;
++    type Ram = Rc<RefCell<Vec<u8>>>;
++
++    pub struct Region(Ram);
++
++    impl DmaRegion for Region {
++        fn device_addr(&self) -> u64 {
++            BASE
++        }
++        fn write(&mut self, offset: usize, bytes: &[u8]) {
++            self.0.borrow_mut()[offset..offset + bytes.len()].copy_from_slice(bytes);
++        }
++        fn read(&mut self, offset: usize, out: &mut [u8]) {
++            out.copy_from_slice(&self.0.borrow()[offset..offset + out.len()]);
++        }
++        fn barrier(&mut self) {}
++    }
++
++    #[derive(Default)]
++    struct Ring {
++        ready: u32,
++        size: u32,
++        addrs: [u32; 6],
++        taken: u16,
++        used: u16,
++    }
++
++    /// A device with a receive and a transmit queue that works on its queues only when told to, as a host thread does.
++    pub struct Device {
++        ram: Ram,
++        pub id: u32,
++        pub config: [u32; 2],
++        status: u32,
++        /// Everything by default, so a driver that takes too much is caught.
++        pub offered: u64,
++        feature_sel: u32,
++        pub accepted: [u32; 2],
++        driver_sel: u32,
++        queue: usize,
++        rings: [Ring; 2],
++        pub notified: Vec<u32>,
++    }
++
++    impl Device {
++        /// A device of type `id` and the zeroed guest memory it shares.
++        pub fn new(id: u32, region_len: usize) -> (Self, Region) {
++            let ram: Ram = Rc::new(RefCell::new(std::vec![0; region_len]));
++            let device = Self {
++                ram: ram.clone(),
++                id,
++                config: [0; 2],
++                status: 0,
++                offered: u64::MAX,
++                feature_sel: 0,
++                accepted: [0; 2],
++                driver_sel: 0,
++                queue: 0,
++                rings: Default::default(),
++                notified: Vec::new(),
++            };
++            (device, Region(ram))
++        }
++
++        fn addr(&self, queue: usize, i: usize) -> usize {
++            let addrs = &self.rings[queue].addrs;
++            ((u64::from(addrs[i]) | u64::from(addrs[i + 1]) << 32) - BASE) as usize
++        }
++
++        fn bytes(&self, at: usize, len: usize) -> Vec<u8> {
++            self.ram.borrow()[at..at + len].to_vec()
++        }
++
++        fn word(&self, at: usize) -> u16 {
++            u16::from_le_bytes(self.bytes(at, 2).try_into().unwrap())
++        }
++
++        /// Pop one chain: its head, buffer offset, length and flags.
++        pub fn pop(&mut self, queue: usize) -> Option<(u16, usize, usize, u16)> {
++            assert!(self.status & device_status::DRIVER_OK != 0 && self.rings[queue].ready == 1);
++            let avail = self.addr(queue, 2);
++            let taken = self.rings[queue].taken;
++            if self.word(avail + 2) == taken {
++                return None;
++            }
++            self.rings[queue].taken = taken.wrapping_add(1);
++            let size = self.rings[queue].size as usize;
++            let head = self.word(avail + 4 + usize::from(taken) % size * 2);
++            let desc = self.bytes(self.addr(queue, 0) + usize::from(head) * 16, 16);
++            let address = u64::from_le_bytes(desc[0..8].try_into().unwrap());
++            let len = u32::from_le_bytes(desc[8..12].try_into().unwrap()) as usize;
++            let flags = u16::from_le_bytes(desc[12..14].try_into().unwrap());
++            Some((head, (address - BASE) as usize, len, flags))
++        }
++
++        pub fn complete(&mut self, queue: usize, head: u32, len: u32) {
++            let at = self.addr(queue, 4);
++            let ring = &mut self.rings[queue];
++            let entry = at + 4 + usize::from(ring.used) % ring.size as usize * 8;
++            ring.used = ring.used.wrapping_add(1);
++            let mut ram = self.ram.borrow_mut();
++            ram[entry..entry + 4].copy_from_slice(&head.to_le_bytes());
++            ram[entry + 4..entry + 8].copy_from_slice(&len.to_le_bytes());
++            ram[at + 2..at + 4].copy_from_slice(&ring.used.to_le_bytes());
++        }
++
++        /// Fill one receive buffer with `message`; false when the guest left none.
++        pub fn deliver(&mut self, message: &[u8]) -> bool {
++            let Some((head, at, len, flags)) = self.pop(0) else {
++                return false;
++            };
++            assert_eq!(flags, split_ring::DESC_F_WRITE);
++            assert!(message.len() <= len);
++            self.ram.borrow_mut()[at..at + message.len()].copy_from_slice(message);
++            self.complete(0, u32::from(head), message.len() as u32);
++            true
++        }
++
++        /// Take the oldest message the guest sent, without finishing its buffer.
++        pub fn sent(&mut self) -> Option<(u32, Vec<u8>)> {
++            let (head, at, len, flags) = self.pop(1)?;
++            assert_eq!(flags, 0);
++            Some((u32::from(head), self.bytes(at, len)))
++        }
++    }
++
++    impl RegisterIo for Device {
++        fn read32(&mut self, offset: u32) -> u32 {
++            match offset {
++                mmio::MAGIC_VALUE => mmio::MAGIC,
++                mmio::VERSION => mmio::VERSION_MODERN,
++                mmio::DEVICE_ID => self.id,
++                mmio::DEVICE_FEATURES => (self.offered >> (32 * self.feature_sel)) as u32,
++                at if at >= mmio::CONFIG => self.config[(at - mmio::CONFIG) as usize / 4],
++                mmio::QUEUE_NUM_MAX => 128,
++                mmio::QUEUE_READY => self.rings[self.queue].ready,
++                mmio::STATUS => self.status,
++                _ => 0,
++            }
++        }
++
++        fn write32(&mut self, offset: u32, value: u32) {
++            let ring = &mut self.rings[self.queue];
++            match offset {
++                mmio::STATUS => self.status = value,
++                mmio::DEVICE_FEATURES_SEL => self.feature_sel = value,
++                mmio::DRIVER_FEATURES_SEL => self.driver_sel = value,
++                mmio::DRIVER_FEATURES => self.accepted[self.driver_sel as usize] = value,
++                mmio::QUEUE_SEL => self.queue = value as usize,
++                mmio::QUEUE_NUM => ring.size = value,
++                mmio::QUEUE_READY => {
++                    assert_eq!(self.status & device_status::DRIVER_OK, 0);
++                    ring.ready = value;
++                }
++                mmio::QUEUE_DESC_LOW => ring.addrs[0] = value,
++                mmio::QUEUE_DESC_HIGH => ring.addrs[1] = value,
++                mmio::QUEUE_AVAIL_LOW => ring.addrs[2] = value,
++                mmio::QUEUE_AVAIL_HIGH => ring.addrs[3] = value,
++                mmio::QUEUE_USED_LOW => ring.addrs[4] = value,
++                mmio::QUEUE_USED_HIGH => ring.addrs[5] = value,
++                mmio::QUEUE_NOTIFY => self.notified.push(value),
++                _ => {}
++            }
++        }
++    }
++}
+diff --git a/lib/kumo-virtio/src/console.rs b/lib/kumo-virtio/src/console.rs
+index 8dd2648a..9d9b3fbc 100644
+--- a/lib/kumo-virtio/src/console.rs
++++ b/lib/kumo-virtio/src/console.rs
+@@ -1,108 +1,26 @@
+ //! The virtio console (virtio 1.2 section 5.3), one port and no `MULTIPORT`: queue 0 brings bytes
+ //! in and queue 1 takes bytes out. The device has no request format, so each buffer is just bytes.
+ //!
+-//! Everything lives in ONE physically contiguous region the driver owns ([`DmaRegion`]): for each
+-//! queue its rings, then one page of buffers. Descriptor `i` always names buffer `i`, so a buffer
+-//! is either posted to the device or the driver's, and a bit per buffer says which.
++//! Everything lives in ONE physically contiguous region the driver owns ([`DmaRegion`]), one
++//! [`BufferQueue`] after the other.
+ 
+ use crate::blk::DmaRegion;
+-use crate::{
+-    enable_queue, ids, mmio, negotiate, start_device, ActiveSplitQueue, Error, MmioIdentity,
+-    NegotiatedFeatures, RegisterIo, SplitDescriptor, SplitQueueLayout, SplitQueueMemory,
+-    SPLIT_QUEUE_ALIGN,
+-};
++use crate::buffers::{BufferQueue, Shape};
++use crate::{ids, mmio, negotiate, start_device, Error, MmioIdentity, RegisterIo};
+ 
+ pub const BUFFERS: u16 = 16;
+ /// Sora reads at most this many bytes per message, so one buffer is one message.
+ pub const BUFFER_LEN: usize = 256;
+ const RECEIVE: u16 = 0;
+ const TRANSMIT: u16 = 1;
+-const PAGE: usize = SPLIT_QUEUE_ALIGN as usize;
+-const _: () = assert!(BUFFERS as usize * BUFFER_LEN <= PAGE);
+-
+-/// Offsets in one queue's half of the region.
+-fn queue_span() -> Result<(usize, usize), Error> {
+-    let rings = SplitQueueLayout::new(BUFFERS, SPLIT_QUEUE_ALIGN)?.total_len as usize;
+-    let buffers = rings.next_multiple_of(PAGE);
+-    Ok((buffers, buffers + PAGE))
+-}
++const SHAPE: Shape = Shape {
++    buffers: BUFFERS,
++    buffer_len: BUFFER_LEN,
++};
+ 
+ /// How many bytes of contiguous, zeroed DMA memory [`Console::start`] needs.
+ pub fn region_len() -> Result<usize, Error> {
+-    Ok(2 * queue_span()?.1)
+-}
+-
+-/// One queue whose descriptors each own a fixed buffer.
+-struct BufferQueue {
+-    queue: ActiveSplitQueue,
+-    /// Where this queue's rings start in the region.
+-    base: usize,
+-    buffers: usize,
+-    device_writes: bool,
+-    avail_idx: u16,
+-    used_seen: u16,
+-    /// Bit `i`: the device has buffer `i`.
+-    posted: u32,
+-}
+-
+-impl BufferQueue {
+-    fn buffer(&self, slot: usize) -> usize {
+-        self.buffers + slot * BUFFER_LEN
+-    }
+-
+-    fn free(&self) -> Option<usize> {
+-        let slot = self.posted.trailing_ones() as usize;
+-        (slot < usize::from(self.queue.layout.queue_size)).then_some(slot)
+-    }
+-
+-    /// Give buffer `slot` to the device. The caller notifies it.
+-    fn post(&mut self, mem: &mut impl DmaRegion, slot: usize, len: usize) {
+-        debug_assert!(self.posted & 1 << slot == 0 && len <= BUFFER_LEN);
+-        let layout = self.queue.layout;
+-        let mut desc = SplitDescriptor::new(
+-            mem.device_addr() + self.buffer(slot) as u64,
+-            len as u32,
+-            0,
+-            0,
+-        );
+-        if self.device_writes {
+-            desc = desc.writable();
+-        }
+-        let table = self.base + layout.desc_offset as usize;
+-        mem.write(table + slot * SplitDescriptor::ENCODED_LEN, &desc.encode());
+-        let avail = self.base + layout.avail_offset as usize;
+-        let entry = usize::from(self.avail_idx % layout.queue_size);
+-        mem.write(avail + 4 + entry * 2, &(slot as u16).to_le_bytes());
+-        mem.barrier();
+-        self.avail_idx = self.avail_idx.wrapping_add(1);
+-        mem.write(avail + 2, &self.avail_idx.to_le_bytes());
+-        mem.barrier();
+-        self.posted |= 1 << slot;
+-    }
+-
+-    /// The next buffer the device is done with, and how many bytes it wrote there.
+-    fn take(&mut self, mem: &mut impl DmaRegion) -> Result<Option<(usize, usize)>, Error> {
+-        let layout = self.queue.layout;
+-        let used = self.base + layout.used_offset as usize;
+-        let mut idx = [0; 2];
+-        mem.read(used + 2, &mut idx);
+-        if u16::from_le_bytes(idx) == self.used_seen {
+-            return Ok(None);
+-        }
+-        mem.barrier();
+-        let entry = usize::from(self.used_seen % layout.queue_size);
+-        let mut elem = [0; 8];
+-        mem.read(used + 4 + entry * 8, &mut elem);
+-        let slot = u32::from_le_bytes([elem[0], elem[1], elem[2], elem[3]]);
+-        let len = u32::from_le_bytes([elem[4], elem[5], elem[6], elem[7]]) as usize;
+-        if slot >= u32::from(layout.queue_size) || self.posted & 1 << slot == 0 || len > BUFFER_LEN
+-        {
+-            return Err(Error::UsedRingInvalid);
+-        }
+-        self.used_seen = self.used_seen.wrapping_add(1);
+-        self.posted &= !(1 << slot);
+-        Ok(Some((slot as usize, len)))
+-    }
++    Ok(2 * SHAPE.span()?)
+ }
+ 
+ /// A live console: both queues running, every receive buffer with the device.
+@@ -125,8 +43,8 @@ impl Console {
+         .require_modern(ids::CONSOLE)?;
+         // No optional feature: size, multiport and emergency write are all left alone.
+         let negotiated = negotiate(io, identity, |_| Ok(0))?;
+-        let receive = Self::queue(io, mem, negotiated, RECEIVE)?;
+-        let transmit = Self::queue(io, mem, negotiated, TRANSMIT)?;
++        let receive = BufferQueue::receive(io, mem, negotiated, RECEIVE, 0, SHAPE)?;
++        let transmit = BufferQueue::transmit(io, mem, negotiated, TRANSMIT, SHAPE.span()?, SHAPE)?;
+         start_device(io)?;
+         let mut console = Self {
+             receive,
+@@ -140,35 +58,6 @@ impl Console {
+         Ok(console)
+     }
+ 
+-    fn queue(
+-        io: &mut impl RegisterIo,
+-        mem: &impl DmaRegion,
+-        negotiated: NegotiatedFeatures,
+-        index: u16,
+-    ) -> Result<BufferQueue, Error> {
+-        let (buffers, span) = queue_span()?;
+-        let base = usize::from(index) * span;
+-        let queue = enable_queue(
+-            io,
+-            negotiated,
+-            index,
+-            SplitQueueMemory {
+-                device_addr: mem.device_addr() + base as u64,
+-                len: buffers as u64,
+-                preferred_size: BUFFERS,
+-            },
+-        )?;
+-        Ok(BufferQueue {
+-            queue,
+-            base,
+-            buffers: base + buffers,
+-            device_writes: index == RECEIVE,
+-            avail_idx: 0,
+-            used_seen: 0,
+-            posted: 0,
+-        })
+-    }
+-
+     /// Copy the next input into `out` and return its length and buffer. The buffer stays the
+     /// driver's until [`Self::release`], so input nobody can take yet stops the host's writes
+     /// instead of piling up in the guest.
+@@ -239,175 +128,31 @@ impl Console {
+ mod tests {
+     extern crate std;
+     use super::*;
+-    use crate::{device_features, device_status, split_ring};
+-    use std::cell::RefCell;
+-    use std::rc::Rc;
++    use crate::buffers::fake::{Device, Region};
++    use crate::device_features;
+     use std::vec::Vec;
+ 
+-    const BASE: u64 = 0x4_0000_0000;
+-    type Ram = Rc<RefCell<Vec<u8>>>;
+-
+-    struct Region(Ram);
+-
+-    impl DmaRegion for Region {
+-        fn device_addr(&self) -> u64 {
+-            BASE
+-        }
+-        fn write(&mut self, offset: usize, bytes: &[u8]) {
+-            self.0.borrow_mut()[offset..offset + bytes.len()].copy_from_slice(bytes);
+-        }
+-        fn read(&mut self, offset: usize, out: &mut [u8]) {
+-            out.copy_from_slice(&self.0.borrow()[offset..offset + out.len()]);
+-        }
+-        fn barrier(&mut self) {}
+-    }
+-
+-    #[derive(Default)]
+-    struct Ring {
+-        ready: u32,
+-        size: u32,
+-        addrs: [u32; 6],
+-        taken: u16,
+-        used: u16,
+-    }
+-
+-    /// A console device that works on its queues only when told to, as a host thread does.
+-    struct Device {
+-        ram: Ram,
+-        id: u32,
+-        status: u32,
+-        feature_sel: u32,
+-        accepted: [u32; 2],
+-        driver_sel: u32,
+-        queue: usize,
+-        rings: [Ring; 2],
+-        notified: Vec<u32>,
+-    }
+-
+-    impl Device {
+-        fn addr(&self, queue: usize, i: usize) -> usize {
+-            let addrs = &self.rings[queue].addrs;
+-            ((u64::from(addrs[i]) | u64::from(addrs[i + 1]) << 32) - BASE) as usize
+-        }
+-
+-        fn bytes(&self, at: usize, len: usize) -> Vec<u8> {
+-            self.ram.borrow()[at..at + len].to_vec()
+-        }
+-
+-        fn word(&self, at: usize) -> u16 {
+-            u16::from_le_bytes(self.bytes(at, 2).try_into().unwrap())
+-        }
+-
+-        /// Pop one chain: its head, buffer offset, length and flags.
+-        fn pop(&mut self, queue: usize) -> Option<(u16, usize, usize, u16)> {
+-            assert!(self.status & device_status::DRIVER_OK != 0 && self.rings[queue].ready == 1);
+-            let avail = self.addr(queue, 2);
+-            let taken = self.rings[queue].taken;
+-            if self.word(avail + 2) == taken {
+-                return None;
+-            }
+-            self.rings[queue].taken = taken.wrapping_add(1);
+-            let size = self.rings[queue].size as usize;
+-            let head = self.word(avail + 4 + usize::from(taken) % size * 2);
+-            let desc = self.bytes(self.addr(queue, 0) + usize::from(head) * 16, 16);
+-            let address = u64::from_le_bytes(desc[0..8].try_into().unwrap());
+-            let len = u32::from_le_bytes(desc[8..12].try_into().unwrap()) as usize;
+-            let flags = u16::from_le_bytes(desc[12..14].try_into().unwrap());
+-            Some((head, (address - BASE) as usize, len, flags))
+-        }
+-
+-        fn complete(&mut self, queue: usize, head: u32, len: u32) {
+-            let at = self.addr(queue, 4);
+-            let ring = &mut self.rings[queue];
+-            let entry = at + 4 + usize::from(ring.used) % ring.size as usize * 8;
+-            ring.used = ring.used.wrapping_add(1);
+-            let mut ram = self.ram.borrow_mut();
+-            ram[entry..entry + 4].copy_from_slice(&head.to_le_bytes());
+-            ram[entry + 4..entry + 8].copy_from_slice(&len.to_le_bytes());
+-            ram[at + 2..at + 4].copy_from_slice(&ring.used.to_le_bytes());
+-        }
+-
+-        /// The host types `bytes`; how many the guest had room for.
+-        fn input(&mut self, bytes: &[u8]) -> usize {
+-            let mut done = 0;
+-            for piece in bytes.chunks(BUFFER_LEN) {
+-                let Some((head, at, len, flags)) = self.pop(0) else {
+-                    break;
+-                };
+-                assert_eq!((len, flags), (BUFFER_LEN, split_ring::DESC_F_WRITE));
+-                self.ram.borrow_mut()[at..at + piece.len()].copy_from_slice(piece);
+-                self.complete(0, u32::from(head), piece.len() as u32);
+-                done += piece.len();
+-            }
+-            done
+-        }
+-
+-        /// The host reads everything sent so far.
+-        fn output(&mut self) -> Vec<u8> {
+-            let mut out = Vec::new();
+-            while let Some((head, at, len, flags)) = self.pop(1) {
+-                assert_eq!(flags, 0);
+-                out.extend(self.bytes(at, len));
+-                self.complete(1, u32::from(head), 0);
+-            }
+-            out
+-        }
++    /// The host types `bytes`; how many the guest had room for.
++    fn input(device: &mut Device, bytes: &[u8]) -> usize {
++        let pieces = bytes.chunks(BUFFER_LEN);
++        pieces
++            .take_while(|p| device.deliver(p))
++            .map(<[u8]>::len)
++            .sum()
+     }
+ 
+-    impl RegisterIo for Device {
+-        fn read32(&mut self, offset: u32) -> u32 {
+-            match offset {
+-                mmio::MAGIC_VALUE => mmio::MAGIC,
+-                mmio::VERSION => mmio::VERSION_MODERN,
+-                mmio::DEVICE_ID => self.id,
+-                // Everything is offered; the driver must take VERSION_1 alone.
+-                mmio::DEVICE_FEATURES => u32::MAX,
+-                mmio::QUEUE_NUM_MAX => 128,
+-                mmio::QUEUE_READY => self.rings[self.queue].ready,
+-                mmio::STATUS => self.status,
+-                _ => 0,
+-            }
+-        }
+-
+-        fn write32(&mut self, offset: u32, value: u32) {
+-            let ring = &mut self.rings[self.queue];
+-            match offset {
+-                mmio::STATUS => self.status = value,
+-                mmio::DEVICE_FEATURES_SEL => self.feature_sel = value,
+-                mmio::DRIVER_FEATURES_SEL => self.driver_sel = value,
+-                mmio::DRIVER_FEATURES => self.accepted[self.driver_sel as usize] = value,
+-                mmio::QUEUE_SEL => self.queue = value as usize,
+-                mmio::QUEUE_NUM => ring.size = value,
+-                mmio::QUEUE_READY => {
+-                    assert_eq!(self.status & device_status::DRIVER_OK, 0);
+-                    ring.ready = value;
+-                }
+-                mmio::QUEUE_DESC_LOW => ring.addrs[0] = value,
+-                mmio::QUEUE_DESC_HIGH => ring.addrs[1] = value,
+-                mmio::QUEUE_AVAIL_LOW => ring.addrs[2] = value,
+-                mmio::QUEUE_AVAIL_HIGH => ring.addrs[3] = value,
+-                mmio::QUEUE_USED_LOW => ring.addrs[4] = value,
+-                mmio::QUEUE_USED_HIGH => ring.addrs[5] = value,
+-                mmio::QUEUE_NOTIFY => self.notified.push(value),
+-                _ => {}
+-            }
++    /// The host reads everything sent so far.
++    fn output(device: &mut Device) -> Vec<u8> {
++        let mut out = Vec::new();
++        while let Some((head, bytes)) = device.sent() {
++            out.extend(bytes);
++            device.complete(1, head, 0);
+         }
++        out
+     }
+ 
+     fn started() -> (Device, Region, Console) {
+-        let ram: Ram = Rc::new(RefCell::new(std::vec![0; region_len().unwrap()]));
+-        let mut device = Device {
+-            ram: ram.clone(),
+-            id: ids::CONSOLE,
+-            status: 0,
+-            feature_sel: 0,
+-            accepted: [0; 2],
+-            driver_sel: 0,
+-            queue: 0,
+-            rings: Default::default(),
+-            notified: Vec::new(),
+-        };
+-        let mut mem = Region(ram);
++        let (mut device, mut mem) = Device::new(ids::CONSOLE, region_len().unwrap());
+         let console = Console::start(&mut device, &mut mem).unwrap();
+         (device, mem, console)
+     }
+@@ -440,7 +185,7 @@ mod tests {
+         let mut out = [0; BUFFER_LEN];
+         for round in 0..70_000u32 {
+             let typed = round.to_le_bytes();
+-            assert_eq!(device.input(&typed), 4);
++            assert_eq!(input(&mut device, &typed), 4);
+             let (slot, len) = console.receive(&mut mem, &mut out).unwrap().unwrap();
+             assert_eq!(out[..len], typed);
+             console.release(&mut device, &mut mem, slot);
+@@ -451,12 +196,16 @@ mod tests {
+     #[test]
+     fn input_nobody_takes_stops_the_host() {
+         let (mut device, mut mem, mut console) = started();
+-        assert_eq!(device.input(&[b'x'; 5000]), 4096);
++        assert_eq!(input(&mut device, &[b'x'; 5000]), 4096);
+         let mut out = [0; BUFFER_LEN];
+         let (slot, _) = console.receive(&mut mem, &mut out).unwrap().unwrap();
+-        assert_eq!(device.input(b"y"), 0, "a held buffer is not the device's");
++        assert_eq!(
++            input(&mut device, b"y"),
++            0,
++            "a held buffer is not the device's"
++        );
+         console.release(&mut device, &mut mem, slot);
+-        assert_eq!(device.input(b"y"), 1);
++        assert_eq!(input(&mut device, b"y"), 1);
+     }
+ 
+     #[test]
+@@ -469,11 +218,11 @@ mod tests {
+             sent += n;
+             if n == 0 {
+                 assert!(!console.can_send());
+-                seen.extend(device.output());
++                seen.extend(output(&mut device));
+                 console.reclaim(&mut mem).unwrap();
+             }
+         }
+-        seen.extend(device.output());
++        seen.extend(output(&mut device));
+         assert_eq!(seen, text);
+         assert_eq!(device.notified.last(), Some(&1));
+     }
+@@ -488,7 +237,7 @@ mod tests {
+                 "a pair split over two messages stays one"
+             );
+         }
+-        assert_eq!(device.output(), b"a\r\nb\r\nc\r\n\r\n");
++        assert_eq!(output(&mut device), b"a\r\nb\r\nc\r\n\r\n");
+         // A newline that no longer fits with its carriage return waits for the next buffer.
+         let mut line = [b'x'; BUFFER_LEN];
+         line[BUFFER_LEN - 1] = b'\n';
+diff --git a/lib/kumo-virtio/src/lib.rs b/lib/kumo-virtio/src/lib.rs
+index 98905da1..312d6f64 100644
+--- a/lib/kumo-virtio/src/lib.rs
++++ b/lib/kumo-virtio/src/lib.rs
+@@ -8,8 +8,10 @@
+ //! SH8-d (j930): [`blk`] adds the request engine `drv-virtio-blk` drives.
+ 
+ pub mod blk;
++mod buffers;
+ pub mod console;
+ pub mod mapped;
++pub mod net;
+ pub mod pci;
+ 
+ pub mod mmio {
+@@ -48,8 +50,10 @@ pub mod mmio {
+ 
+ pub mod ids {
+     pub const NONE: u32 = 0;
++    pub const NETWORK: u32 = 1;
+     pub const BLOCK: u32 = 2;
+     pub const CONSOLE: u32 = 3;
++    pub const TRANSITIONAL_NETWORK: u32 = 0x1000;
+     pub const TRANSITIONAL_BLOCK: u32 = 0x1001;
+     pub const TRANSITIONAL_CONSOLE: u32 = 0x1003;
+ }
+@@ -136,6 +140,8 @@ pub enum Error {
+     QueueRejected,
+     DriverStatusInvalid,
+     DriverRejected,
++    /// A network device without a usable address of its own.
++    MissingMac,
+     /// The device used a buffer it was not given.
+     UsedRingInvalid,
+ }
+diff --git a/lib/kumo-virtio/src/net.rs b/lib/kumo-virtio/src/net.rs
+new file mode 100644
+index 00000000..99b32d6d
+--- /dev/null
++++ b/lib/kumo-virtio/src/net.rs
+@@ -0,0 +1,323 @@
++//! The virtio network device (virtio 1.2 section 5.1), one queue pair and no offload: queue 0
++//! brings Ethernet frames in and queue 1 takes them out. Each buffer is a [`HEADER_LEN`]-byte
++//! header and one whole frame.
++//!
++//! With no offload negotiated the header carries nothing: the device must hand over complete
++//! frames with finished checksums, and gets the same.
++
++use crate::blk::DmaRegion;
++use crate::buffers::{BufferQueue, Shape};
++use crate::{ids, mmio, negotiate, start_device, Error, MmioIdentity, RegisterIo};
++
++/// The device has its own address in configuration space.
++pub const FEATURE_MAC: u64 = 1 << 5;
++/// An untagged frame of a 1500-byte MTU link, without its checksum trailer.
++pub const FRAME_MAX: usize = 1514;
++const FRAME_MIN: usize = 14;
++/// `virtio_net_hdr_v1`. A VERSION_1 device always uses the form with `num_buffers`.
++pub const HEADER_LEN: usize = 12;
++pub const RECEIVE_BUFFERS: u16 = 32;
++pub const TRANSMIT_BUFFERS: u16 = 16;
++/// Room for more than the largest frame, so one that is too long is seen as such.
++const BUFFER_LEN: usize = 2048;
++const RECEIVE: u16 = 0;
++const TRANSMIT: u16 = 1;
++
++const RECEIVE_SHAPE: Shape = Shape {
++    buffers: RECEIVE_BUFFERS,
++    buffer_len: BUFFER_LEN,
++};
++const TRANSMIT_SHAPE: Shape = Shape {
++    buffers: TRANSMIT_BUFFERS,
++    buffer_len: BUFFER_LEN,
++};
++
++/// How many bytes of contiguous, zeroed DMA memory [`Net::start`] needs.
++pub fn region_len() -> Result<usize, Error> {
++    Ok(RECEIVE_SHAPE.span()? + TRANSMIT_SHAPE.span()?)
++}
++
++/// Something in receive buffer `slot`, the driver's until [`Net::release`].
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct Received {
++    pub slot: usize,
++    /// The frame's length, or `None` when what arrived is not one the driver can use.
++    pub len: Option<usize>,
++}
++
++/// A live network device: both queues running, every receive buffer with the device.
++pub struct Net {
++    receive: BufferQueue,
++    transmit: BufferQueue,
++    mac: [u8; 6],
++}
++
++impl Net {
++    /// Negotiate with the device, set up both queues in `mem` and hand it the receive buffers.
++    pub fn start(io: &mut impl RegisterIo, mem: &mut impl DmaRegion) -> Result<Self, Error> {
++        let identity = MmioIdentity::new(
++            io.read32(mmio::MAGIC_VALUE),
++            io.read32(mmio::VERSION),
++            io.read32(mmio::DEVICE_ID),
++            io.read32(mmio::VENDOR_ID),
++        )
++        .require_modern(ids::NETWORK)?;
++        let negotiated = negotiate(io, identity, |offered| match offered & FEATURE_MAC {
++            0 => Err(Error::MissingMac),
++            mac => Ok(mac),
++        })?;
++        let mac = read_mac(io);
++        // Group addresses, and the all-zero one, name no single station.
++        if mac[0] & 1 != 0 || mac == [0; 6] {
++            return Err(Error::MissingMac);
++        }
++        let base = RECEIVE_SHAPE.span()?;
++        let receive = BufferQueue::receive(io, mem, negotiated, RECEIVE, 0, RECEIVE_SHAPE)?;
++        let transmit = BufferQueue::transmit(io, mem, negotiated, TRANSMIT, base, TRANSMIT_SHAPE)?;
++        start_device(io)?;
++        let mut net = Self {
++            receive,
++            transmit,
++            mac,
++        };
++        while let Some(slot) = net.receive.free() {
++            net.receive.post(mem, slot, BUFFER_LEN);
++        }
++        io.write32(mmio::QUEUE_NOTIFY, u32::from(RECEIVE));
++        Ok(net)
++    }
++
++    pub fn mac(&self) -> [u8; 6] {
++        self.mac
++    }
++
++    /// Copy the next frame into `out`. Its buffer stays the driver's until [`Self::release`], so
++    /// frames nobody can take yet queue in the host instead of the guest.
++    pub fn receive(
++        &mut self,
++        mem: &mut impl DmaRegion,
++        out: &mut [u8; FRAME_MAX],
++    ) -> Result<Option<Received>, Error> {
++        let Some((slot, written)) = self.receive.take(mem)? else {
++            return Ok(None);
++        };
++        let at = self.receive.buffer(slot);
++        // `flags` and `gso_type`: work left for the driver, which it never agreed to do.
++        let mut offload = [0; 2];
++        mem.read(at, &mut offload);
++        let len = written
++            .checked_sub(HEADER_LEN)
++            .filter(|len| (FRAME_MIN..=FRAME_MAX).contains(len) && offload == [0; 2]);
++        if let Some(len) = len {
++            mem.read(at + HEADER_LEN, &mut out[..len]);
++        }
++        Ok(Some(Received { slot, len }))
++    }
++
++    /// Return a receive buffer to the device.
++    pub fn release(&mut self, io: &mut impl RegisterIo, mem: &mut impl DmaRegion, slot: usize) {
++        self.receive.post(mem, slot, BUFFER_LEN);
++        io.write32(mmio::QUEUE_NOTIFY, u32::from(RECEIVE));
++    }
++
++    /// The next transmit buffer the device has finished with, free again.
++    pub fn reclaim(&mut self, mem: &mut impl DmaRegion) -> Result<Option<usize>, Error> {
++        Ok(self.transmit.take(mem)?.map(|(slot, _)| slot))
++    }
++
++    /// Whether [`Self::send`] has a buffer for a frame now.
++    pub fn can_send(&self) -> bool {
++        self.transmit.free().is_some()
++    }
++
++    /// Send one frame and return the buffer it went in; `None` when every buffer is with the
++    /// device or `frame` is not a frame.
++    pub fn send(
++        &mut self,
++        io: &mut impl RegisterIo,
++        mem: &mut impl DmaRegion,
++        frame: &[u8],
++    ) -> Option<usize> {
++        if !(FRAME_MIN..=FRAME_MAX).contains(&frame.len()) {
++            return None;
++        }
++        let slot = self.transmit.free()?;
++        let at = self.transmit.buffer(slot);
++        // The memory came zeroed and only frames are ever written after the header, so the
++        // header is still the all-zero "no offload" one.
++        mem.write(at + HEADER_LEN, frame);
++        self.transmit.post(mem, slot, HEADER_LEN + frame.len());
++        io.write32(mmio::QUEUE_NOTIFY, u32::from(TRANSMIT));
++        Some(slot)
++    }
++}
++
++fn read_mac(io: &mut impl RegisterIo) -> [u8; 6] {
++    loop {
++        let before = io.read32(mmio::CONFIG_GENERATION);
++        let low = io.read32(mmio::CONFIG).to_le_bytes();
++        let high = io.read32(mmio::CONFIG + 4).to_le_bytes();
++        if io.read32(mmio::CONFIG_GENERATION) == before {
++            return [low[0], low[1], low[2], low[3], high[0], high[1]];
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    extern crate std;
++    use super::*;
++    use crate::buffers::fake::{Device, Region};
++    use crate::device_features;
++    use std::vec::Vec;
++
++    const MAC: [u8; 6] = [0x52, 0x54, 0, 0x4b, 0x55, 0x4d];
++
++    fn device() -> (Device, Region) {
++        let (mut device, mem) = Device::new(ids::NETWORK, region_len().unwrap());
++        // The two bytes after the address are the link status.
++        device.config = [0x4b00_5452, 0xffff_4d55];
++        (device, mem)
++    }
++
++    fn started() -> (Device, Region, Net) {
++        let (mut device, mut mem) = device();
++        let net = Net::start(&mut device, &mut mem).unwrap();
++        (device, mem, net)
++    }
++
++    /// A message as the host writes it: the header, then the frame.
++    fn message(frame: &[u8]) -> Vec<u8> {
++        let mut message = std::vec![0; HEADER_LEN];
++        message[10] = 1;
++        message.extend(frame);
++        message
++    }
++
++    #[test]
++    fn takes_the_address_and_no_offload() {
++        let (mut device, _, net) = started();
++        assert_eq!(net.mac(), MAC);
++        assert_eq!(
++            device.accepted,
++            [
++                FEATURE_MAC as u32,
++                (device_features::VERSION_1 >> 32) as u32
++            ]
++        );
++        assert_eq!(device.notified, [0]);
++        assert_eq!((0..99).take_while(|_| device.pop(0).is_some()).count(), 32);
++        assert!(device.pop(1).is_none(), "nothing is sent unasked");
++    }
++
++    #[test]
++    fn refuses_a_device_without_its_own_address() {
++        let refusal = |change: fn(&mut Device)| {
++            let (mut device, mut mem) = device();
++            change(&mut device);
++            Net::start(&mut device, &mut mem).err()
++        };
++        assert_eq!(
++            refusal(|d| d.offered &= !FEATURE_MAC),
++            Some(Error::MissingMac)
++        );
++        assert_eq!(refusal(|d| d.config = [0; 2]), Some(Error::MissingMac));
++        assert_eq!(refusal(|d| d.config[0] |= 1), Some(Error::MissingMac));
++        assert_eq!(
++            refusal(|d| d.id = ids::CONSOLE),
++            Some(Error::UnsupportedDevice)
++        );
++    }
++
++    #[test]
++    fn frames_cross_whole_both_ways() {
++        let (mut device, mut mem, mut net) = started();
++        let mut out = [0; FRAME_MAX];
++        for len in [FRAME_MIN, 60, 777, FRAME_MAX] {
++            let frame: Vec<u8> = (0..len).map(|i| (i * 7 + len) as u8 | 1).collect();
++            assert!(device.deliver(&message(&frame)));
++            let got = net.receive(&mut mem, &mut out).unwrap().unwrap();
++            assert_eq!(got.len, Some(len));
++            assert_eq!(out[..len], frame);
++            net.release(&mut device, &mut mem, got.slot);
++
++            let slot = net.send(&mut device, &mut mem, &frame).unwrap();
++            let (head, sent) = device.sent().unwrap();
++            assert_eq!(head as usize, slot);
++            assert_eq!(sent[..HEADER_LEN], [0; HEADER_LEN]);
++            assert_eq!(sent[HEADER_LEN..], frame);
++            device.complete(1, head, 0);
++            assert_eq!(net.reclaim(&mut mem), Ok(Some(slot)));
++        }
++        assert_eq!(net.reclaim(&mut mem), Ok(None));
++    }
++
++    #[test]
++    fn what_is_not_a_plain_frame_is_reported_and_its_buffer_reusable() {
++        let (mut device, mut mem, mut net) = started();
++        let mut needs_checksum = message(&[1; 60]);
++        needs_checksum[0] = 1;
++        let mut segmented = message(&[1; 60]);
++        segmented[1] = 1;
++        let mut out = [0; FRAME_MAX];
++        for bad in [
++            Vec::new(),
++            std::vec![0; HEADER_LEN - 1],
++            message(&[1; FRAME_MIN - 1]),
++            message(&[1; FRAME_MAX + 1]),
++            needs_checksum,
++            segmented,
++        ] {
++            assert!(device.deliver(&bad));
++            let got = net.receive(&mut mem, &mut out).unwrap().unwrap();
++            assert_eq!(got.len, None);
++            net.release(&mut device, &mut mem, got.slot);
++        }
++        assert!(device.deliver(&message(&[1; 60])));
++        assert_eq!(
++            net.receive(&mut mem, &mut out).unwrap().unwrap().len,
++            Some(60)
++        );
++        for len in [0, FRAME_MIN - 1, FRAME_MAX + 1] {
++            assert_eq!(net.send(&mut device, &mut mem, &[1; 1600][..len]), None);
++        }
++    }
++
++    #[test]
++    fn held_frames_stop_the_host_and_a_full_queue_stops_the_guest() {
++        let (mut device, mut mem, mut net) = started();
++        let mut out = [0; FRAME_MAX];
++        let mut held = Vec::new();
++        for i in 0..RECEIVE_BUFFERS as u8 {
++            assert!(device.deliver(&message(&[i; 60])));
++            held.push(net.receive(&mut mem, &mut out).unwrap().unwrap());
++            assert_eq!(out[0], i, "frames keep their order");
++        }
++        assert!(!device.deliver(&message(&[0; 60])));
++        net.release(&mut device, &mut mem, held[5].slot);
++        assert!(device.deliver(&message(&[0; 60])));
++
++        for _ in 0..TRANSMIT_BUFFERS {
++            assert!(net.can_send());
++            assert!(net.send(&mut device, &mut mem, &[2; 60]).is_some());
++        }
++        assert!(!net.can_send());
++        assert_eq!(net.send(&mut device, &mut mem, &[2; 60]), None);
++        // The device may finish them in any order.
++        device.sent().unwrap();
++        let (second, _) = device.sent().unwrap();
++        device.complete(1, second, 0);
++        assert_eq!(net.reclaim(&mut mem), Ok(Some(second as usize)));
++        assert!(net.can_send());
++    }
++
++    #[test]
++    fn a_buffer_the_device_was_not_given_is_an_error() {
++        let (mut device, mut mem, mut net) = started();
++        device.complete(0, 32, 60);
++        let mut out = [0; FRAME_MAX];
++        assert_eq!(net.receive(&mut mem, &mut out), Err(Error::UsedRingInvalid));
++        device.complete(1, 0, 0);
++        assert_eq!(net.reclaim(&mut mem), Err(Error::UsedRingInvalid));
++    }
++}
+diff --git a/lib/kumo-virtio/src/pci.rs b/lib/kumo-virtio/src/pci.rs
+index 787243c0..553af085 100644
+--- a/lib/kumo-virtio/src/pci.rs
++++ b/lib/kumo-virtio/src/pci.rs
+@@ -41,6 +41,11 @@ pub fn is_console(function: &Function) -> bool {
+     is_device(function, ids::CONSOLE, ids::TRANSITIONAL_CONSOLE)
+ }
+ 
++/// Whether a function is a virtio network device, by either ID it can carry.
++pub fn is_net(function: &Function) -> bool {
++    is_device(function, ids::NETWORK, ids::TRANSITIONAL_NETWORK)
++}
++
+ fn is_device(function: &Function, modern: u32, transitional: u32) -> bool {
+     function.endpoint
+         && function.vendor == VENDOR
+diff --git a/toolchain/sdk/licenses.py b/toolchain/sdk/licenses.py
+index 26d11932..6ac1f8b0 100755
+--- a/toolchain/sdk/licenses.py
++++ b/toolchain/sdk/licenses.py
+@@ -159,7 +159,7 @@ FIRST_PARTY = ["kumo", "relibc", "rust-std-deps", "boot-deps"]
+ INITRD = {name: FIRST_PARTY for name in (
+     "bin/sora", "bin/svc-health", "bin/ttyd", "bin/drv-serial", "bin/drv-gpu", "bin/drv-i2c-hid",
+     "bin/drv-xhci", "bin/drv-nvme", "bin/drv-blk", "bin/drv-thermal", "bin/fatfs", "bin/redoxfsd",
+-    "bin/drv-virtio-blk", "bin/drv-virtio-console", "bin/identityd", "bin/netstack", "bin/netprobe", "bin/actorprobe",
++    "bin/drv-virtio-blk", "bin/drv-virtio-console", "bin/drv-virtio-net", "bin/identityd", "bin/netstack", "bin/netprobe", "bin/actorprobe",
+     "bin/asidpair", "bin/actorcall", "bin/ax4idle", "bin/persona-linux-shim", "bin/hello",
+     "bin/gfx-client", "bin/gfx-keys", "bin/gfx-hold", "bin/gpu-client", "bin/gpu-contain-server",
+     "bin/gpu-contain-client", "bin/ls", "bin/args", "bin/cat", "bin/wc", "bin/lua-repl", "bin/threads",
+diff --git a/userland/netprobe/Cargo.toml b/userland/netprobe/Cargo.toml
+index 5035183f..51ea5a80 100644
+--- a/userland/netprobe/Cargo.toml
++++ b/userland/netprobe/Cargo.toml
+@@ -10,7 +10,7 @@ version.workspace = true
+ # The socket-contract probe for PLAN/020 NET2b. The protocol logic it drives is the host-tested
+ # kumo-netstack codec and netstack server core; this bin is only the client side over a real
+ # granted channel, built for aarch64-unknown-none by `cargo xtask image`.
+-[target.'cfg(target_arch = "aarch64")'.dependencies]
++[target.'cfg(any(target_arch = "aarch64", target_os = "none"))'.dependencies]
+ kumo-abi.workspace = true
+ kumo-netstack = { path = "../../lib/kumo-netstack" }
+ kumo-rt = { path = "../kumo-rt" }
+diff --git a/userland/netprobe/build.rs b/userland/netprobe/build.rs
+new file mode 100644
+index 00000000..3c182dfd
+--- /dev/null
++++ b/userland/netprobe/build.rs
+@@ -0,0 +1,23 @@
++//! AMD64 builds link this program as a fixed-address native KUMO image (PLAN/026 U3a): the x86
++//! user linker script and no PIE, as `hello` and Sora do. arm64 builds are untouched.
++use std::{env, path::PathBuf};
++
++fn main() {
++    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
++    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
++    if target_os == "none" && target_arch == "x86_64" {
++        let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
++        let mut linker = manifest.clone();
++        while !linker.join("kumo-user-x86.ld").exists() {
++            assert!(
++                linker.pop(),
++                "kumo-user-x86.ld not found above {}",
++                manifest.display()
++            );
++        }
++        let linker = linker.join("kumo-user-x86.ld");
++        println!("cargo:rustc-link-arg-bins=-T{}", linker.display());
++        println!("cargo:rustc-link-arg-bins=-no-pie");
++        println!("cargo:rerun-if-changed={}", linker.display());
++    }
++}
+diff --git a/userland/netprobe/src/main.rs b/userland/netprobe/src/main.rs
+index 4d90e0bf..38b04b19 100644
+--- a/userland/netprobe/src/main.rs
++++ b/userland/netprobe/src/main.rs
+@@ -17,6 +17,7 @@
+ //! `bg net netprobe tcpserve <port>` + `net netprobe tcpclient <port>`: a 12000-byte stream,
+ //! echoed back exact across partial writes, then half-close and EOF (NET2c).
+ //! `net netprobe restartwait` / `restartfresh <epoch>`: old TCP session death and fresh state.
++//! `net netprobe reach <name> <port> [KiB]`: resolve, connect and echo over the wire, timed.
+ //! `net netprobe tcperrors`: refusal, would-block, deadline, a full send buffer and EOF. Run without `net`, it reports that it holds no network grant —
+ //! the grant is a launcher decision, not something a program can ask for.
+ 
+@@ -32,6 +33,8 @@ use kumo_rt::{channel_read, channel_write, debug_write, process_exit, startup, v
+ 
+ kumo_rt::entry!(main);
+ 
++/// How long `reach` has for everything.
++const REACH_BUDGET_MS: u64 = 15_000;
+ const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+ /// The largest legal request or reply (DESIGN/026: header + address + 2048 B stream payload,
+ /// rounded up). Buffers stay this size because a native child's stack is 16 KiB.
+@@ -1251,17 +1254,17 @@ fn wire_connect_settled(client: &mut Client, ip: [u8; 4], port: u16, retries: u3
+     }
+ }
+ 
+-/// Both directions carry STREAM_TOTAL bytes of the shared generator at once; each is
++/// Both directions carry `total` bytes of the shared generator at once; each is
+ /// verified byte-exact and hashed. Returns whether everything held.
+-fn stream_both_ways(client: &mut Client, stream: u32) -> (bool, usize, u32) {
++fn stream_both_ways(client: &mut Client, stream: u32, total: usize) -> (bool, usize, u32) {
+     let (mut sent, mut got, mut partial) = (0usize, 0usize, 0u64);
+     let (mut hash, mut exact, mut shut, mut eof) = (FNV_START, true, false, false);
+     let mut stalls = 0u32;
+     let mut chunk = [0u8; STREAM_CHUNK];
+     for _ in 0..200_000 {
+         let mut progress = false;
+-        if sent < STREAM_TOTAL {
+-            let n = (STREAM_TOTAL - sent).min(STREAM_CHUNK);
++        if sent < total {
++            let n = (total - sent).min(STREAM_CHUNK);
+             for (i, byte) in chunk[..n].iter_mut().enumerate() {
+                 *byte = stream_byte(sent + i);
+             }
+@@ -1314,7 +1317,7 @@ fn stream_both_ways(client: &mut Client, stream: u32) -> (bool, usize, u32) {
+             break;
+         }
+         if !progress {
+-            let interest = if sent < STREAM_TOTAL {
++            let interest = if sent < total {
+                 WAIT_READABLE | WAIT_WRITABLE
+             } else {
+                 WAIT_READABLE
+@@ -1334,7 +1337,7 @@ fn stream_both_ways(client: &mut Client, stream: u32) -> (bool, usize, u32) {
+             }
+         }
+     }
+-    let ok = exact && eof && shut && sent == STREAM_TOTAL && got == STREAM_TOTAL;
++    let ok = exact && eof && shut && sent == total && got == total;
+     let hash_x = hex32(hash);
+     client.out.line(&[
+         b"netprobe: tcpwire sent ",
+@@ -1359,7 +1362,7 @@ fn tcpwire_client_exchange(client: &mut Client, ip: [u8; 4], port: u16, retries:
+     if stream == 0 {
+         return false;
+     }
+-    let (ok, got, hash) = stream_both_ways(client, stream);
++    let (ok, got, hash) = stream_both_ways(client, stream, STREAM_TOTAL);
+     let status = client.call(Op::Close, stream, 0, &[]).status;
+     let ok = ok && status == Status::Ok;
+     log_tcpwire(b"client", ok, got as u64, hash);
+@@ -1887,6 +1890,41 @@ fn dns_probe(client: &mut Client, mode: &[u8]) {
+     }
+ }
+ 
++/// The whole path once, as a program would use it: look `name` up through the granted resolver,
++/// connect to it and have `kib` KiB echoed back exact. On a fresh boot this is also what starts
++/// netstack and its lease, so the time covers those too.
++fn reach(client: &mut Client, name: &[u8], port: u16, kib: usize) {
++    let start = kumo_rt::clock_get();
++    let ms = || dec((kumo_rt::clock_get() - start) / 1_000_000);
++    let pause = client.udp_socket();
++    client.bind_any(pause, 0);
++    let (status, addr) = dns_resolve(client, pause, name, REACH_BUDGET_MS);
++    client.expect(b"reach lookup", status, Status::Ok);
++    if status != Status::Ok {
++        return;
++    }
++    let resolved = ms();
++    let ip = (addr as u32).to_be_bytes();
++    let stream = wire_connect_settled(client, ip, port, 0);
++    if stream == 0 {
++        return;
++    }
++    let (ok, _, _) = stream_both_ways(client, stream, kib * 1024);
++    let status = client.call(Op::Close, stream, 0, &[]).status;
++    client.expect(b"reach close", status, Status::Ok);
++    let total = ms();
++    let [a, b, c, d] = ip.map(|octet| dec(octet.into()));
++    #[rustfmt::skip]
++    client.out.line(&[
++        b"netprobe: reach ", name, b" ", a.bytes(), b".", b.bytes(), b".", c.bytes(), b".",
++        d.bytes(), b" looked up in ", resolved.bytes(), b" ms, ", dec(kib as u64).bytes(),
++        b" KiB echoed by ", total.bytes(), b" ms",
++    ]);
++    if !ok || kumo_rt::clock_get() - start > REACH_BUDGET_MS * 1_000_000 {
++        client.fail(&[b"reach not exact or not in time"]);
++    }
++}
++
+ /// Poll one lookup until a terminal status. NetUnreachable (the wire is not up yet) is
+ /// retried on the same budget as the boot.
+ fn dns_resolve(client: &mut Client, pause: u32, name: &[u8], budget_ms: u64) -> (Status, u64) {
+@@ -2613,6 +2651,7 @@ extern "C" fn main(
+     // `dns tcp|notcp`: the campaign's truncation expectation follows the boot's resolver
+     // policy, which only the launcher knows.
+     let dns_mode = if mode == b"dns" { args.next() } else { None };
++    let reach_name = if mode == b"reach" { args.next() } else { None };
+     // `wire <ip> <port> [count]` and `ping <ip> [count]` take an address where the other
+     // modes take a port; ping has no port, so its first number is the count.
+     let wire_ip = if mode == b"wire"
+@@ -2657,6 +2696,12 @@ extern "C" fn main(
+     ]);
+     match mode {
+         b"dns" => dns_probe(&mut client, dns_mode.unwrap_or(b"")),
++        b"reach" if reach_name.is_some() && port.is_some_and(|p| p != 0) => reach(
++            &mut client,
++            reach_name.unwrap_or(b""),
++            port.unwrap_or(0),
++            count.map_or(1024, usize::from).clamp(1, 16 * 1024),
++        ),
+         b"udp" => udp(&mut client),
+         b"hold" => {
+             let s = client.udp_socket();
+@@ -2729,7 +2774,7 @@ extern "C" fn main(
+         b"restartfresh" if port.is_some() => restart_fresh(&mut client, port.unwrap_or(0)),
+         _ => {
+             client.out.line(&[
+-                b"usage: net netprobe udp|errors|tcperrors | recv|send <port> <1-4> | tcpserve|tcpclient <port> | restartwait | restartfresh <epoch> | wire <ip> <port> [count] | ping <ip> [count] [retries] | peer <ip> <port> [count] [retries] | tcpwire <ip> <port> [retries] | dhcp <ip> <echo-port> [seconds] | dns tcp|notcp | speed <ip> <port> [seconds] [retries]",
++                b"usage: net netprobe udp|errors|tcperrors | recv|send <port> <1-4> | tcpserve|tcpclient <port> | restartwait | restartfresh <epoch> | wire <ip> <port> [count] | ping <ip> [count] [retries] | peer <ip> <port> [count] [retries] | tcpwire <ip> <port> [retries] | dhcp <ip> <echo-port> [seconds] | dns tcp|notcp | reach <name> <port> [KiB] | speed <ip> <port> [seconds] [retries]",
+             ]);
+             process_exit(2);
+         }
+diff --git a/userland/servers/drv-virtio-net/Cargo.toml b/userland/servers/drv-virtio-net/Cargo.toml
+new file mode 100644
+index 00000000..ba8594d9
+--- /dev/null
++++ b/userland/servers/drv-virtio-net/Cargo.toml
+@@ -0,0 +1,23 @@
++[package]
++name = "drv-virtio-net"
++authors.workspace = true
++edition.workspace = true
++license.workspace = true
++version.workspace = true
++
++# The virtio network device. The queue logic lives (and is host-tested) in kumo-virtio::net and
++# the frame protocol in kumo-netstack; this binary is the syscall boundary.
++[[bin]]
++name = "drv-virtio-net"
++path = "src/main.rs"
++test = false
++bench = false
++doctest = false
++
++[dependencies]
++kumo-netstack = { path = "../../../lib/kumo-netstack" }
++kumo-virtio = { path = "../../../lib/kumo-virtio" }
++
++[target.'cfg(any(target_arch = "aarch64", target_os = "none"))'.dependencies]
++kumo-rt = { path = "../../kumo-rt" }
++kumo-abi = { path = "../../../lib/kumo-abi" }
+diff --git a/userland/servers/drv-virtio-net/build.rs b/userland/servers/drv-virtio-net/build.rs
+new file mode 100644
+index 00000000..3c182dfd
+--- /dev/null
++++ b/userland/servers/drv-virtio-net/build.rs
+@@ -0,0 +1,23 @@
++//! AMD64 builds link this program as a fixed-address native KUMO image (PLAN/026 U3a): the x86
++//! user linker script and no PIE, as `hello` and Sora do. arm64 builds are untouched.
++use std::{env, path::PathBuf};
++
++fn main() {
++    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
++    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
++    if target_os == "none" && target_arch == "x86_64" {
++        let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
++        let mut linker = manifest.clone();
++        while !linker.join("kumo-user-x86.ld").exists() {
++            assert!(
++                linker.pop(),
++                "kumo-user-x86.ld not found above {}",
++                manifest.display()
++            );
++        }
++        let linker = linker.join("kumo-user-x86.ld");
++        println!("cargo:rustc-link-arg-bins=-T{}", linker.display());
++        println!("cargo:rustc-link-arg-bins=-no-pie");
++        println!("cargo:rerun-if-changed={}", linker.display());
++    }
++}
+diff --git a/userland/servers/drv-virtio-net/src/main.rs b/userland/servers/drv-virtio-net/src/main.rs
+new file mode 100644
+index 00000000..2c60b32d
+--- /dev/null
++++ b/userland/servers/drv-virtio-net/src/main.rs
+@@ -0,0 +1,293 @@
++#![no_std]
++#![no_main]
++//! `drv-virtio-net`: a KNF1 frame provider (DESIGN/026 section 3) over a virtio PCI network device.
++//!
++//! The bootstrap channel first delivers one [`kumo_virtio::pci::Bootstrap`] frame with a Resource
++//! bounded to the device's register pages and one interrupt vector. After that it is Sora's admin
++//! channel: each `F` message carries the provider end of a frame channel to one netstack instance,
++//! and replaces the one before it.
++//!
++//! Frames netstack has no credit for stay in the receive buffers they arrived in, so a burst queues
++//! in the host, which has room, instead of being dropped here.
++
++use kumo_abi::{Handle, VmarFlags};
++use kumo_netstack::budget::{self, RX_CREDIT, TX_CREDIT};
++use kumo_netstack::frame::{decode, encode, Body, Frame, TxStatus, HEADER_LEN};
++use kumo_netstack::provider::Provider;
++use kumo_rt::{
++    channel_read_with_handle, channel_try_read_with_handle, channel_write, handle_close,
++    handle_koid, interrupt_complete, interrupt_create, interrupt_wait, port_bind, port_create,
++    port_unbind, port_wait, resource_mint_mmio, vmar_map, vmo_create_contiguous,
++};
++use kumo_virtio::blk::acknowledge_interrupt;
++use kumo_virtio::ids;
++use kumo_virtio::mapped::{Dma, PciWindow};
++use kumo_virtio::net::{region_len, Net, Received, FRAME_MAX, TRANSMIT_BUFFERS};
++use kumo_virtio::pci::{Bootstrap, PciTransport};
++
++kumo_rt::entry!(main);
++
++const REGISTERS_VA: u64 = kumo_rt::USER_WINDOW_BASE + 0x0000_0000_1100_0000;
++const DMA_VA: u64 = kumo_rt::USER_WINDOW_BASE + 0x0000_0000_1200_0000;
++/// The admin message that carries a fresh frame channel.
++const FRAME_CHANNEL_TAG: u8 = b'F';
++const _: () = assert!(FRAME_MAX == budget::FRAME_MAX && TRANSMIT_BUFFERS as usize == TX_CREDIT);
++
++fn fail(message: &[u8]) -> ! {
++    let _ = kumo_rt::log_write(kumo_abi::sys::log_level::ERR, message);
++    kumo_rt::process_exit(1)
++}
++
++fn note(message: &[u8]) {
++    let _ = kumo_rt::log_write(kumo_abi::sys::log_level::NOTICE, message);
++}
++
++fn valid(raw: u64) -> Option<Handle> {
++    (raw != 0 && raw != u64::MAX).then_some(Handle(raw as u32))
++}
++
++fn map(vmo: Handle, va: u64, len: u64, flags: VmarFlags) -> bool {
++    vmar_map(
++        Handle(0),
++        vmo,
++        0,
++        va,
++        len,
++        (VmarFlags::READ | VmarFlags::WRITE | flags).0,
++    ) == 0
++}
++
++/// The channel to one netstack instance, bound to the port, and the protocol state over it.
++struct Link {
++    channel: Handle,
++    port: Handle,
++    provider: Provider,
++}
++
++impl Link {
++    /// Open a generation on a fresh channel: this device's address, then its link state. The
++    /// device reports no speed, and without the status feature its link counts as always up.
++    fn open(port: Handle, channel: Handle, mac: [u8; 6]) -> Option<Self> {
++        if port_bind(port, channel) != 0 {
++            let _ = handle_close(channel);
++            return None;
++        }
++        let mut link = Self {
++            channel,
++            port,
++            provider: Provider::new(),
++        };
++        let hello = link.provider.hello(mac);
++        let up = link.provider.link(true, true, 0);
++        (link.write(Some(hello)) && link.write(up)).then_some(link)
++    }
++
++    /// Send what the protocol state produced. False: the channel is no longer in step with it.
++    fn write(&self, frame: Option<Frame<'_>>) -> bool {
++        let mut wire = [0u8; FRAME_MAX + HEADER_LEN];
++        frame
++            .and_then(|frame| encode(&frame, &mut wire))
++            .is_some_and(|n| channel_write(self.channel, wire.as_ptr(), n) == 0)
++    }
++}
++
++impl Drop for Link {
++    fn drop(&mut self) {
++        let _ = port_unbind(self.port, self.channel);
++        let _ = handle_close(self.channel);
++    }
++}
++
++/// The newest frame channel Sora has sent, or `None` when there is none waiting. The flag says
++/// whether Sora is still there.
++fn take_grant(admin: Handle) -> (Option<Handle>, bool) {
++    let mut newest = None;
++    loop {
++        let mut tag = [0u8; 1];
++        let Some((n, raw)) = channel_try_read_with_handle(admin, tag.as_mut_ptr(), tag.len())
++        else {
++            return (newest, true);
++        };
++        if n == 0 {
++            return (newest, false);
++        }
++        let Some(channel) = valid(raw) else { continue };
++        let unused = if n == 1 && tag[0] == FRAME_CHANNEL_TAG {
++            newest.replace(channel)
++        } else {
++            Some(channel)
++        };
++        if let Some(unused) = unused {
++            let _ = handle_close(unused);
++        }
++    }
++}
++
++#[no_mangle]
++extern "C" fn main(_arg0: u64, bootstrap: u64) -> ! {
++    let admin = Handle(bootstrap as u32);
++    let mut frame = [0u8; Bootstrap::LEN];
++    let (n, raw) = channel_read_with_handle(admin, frame.as_mut_ptr(), frame.len());
++    let (Some(resource), Some(boot)) = (valid(raw), frame.get(..n).and_then(Bootstrap::decode))
++    else {
++        fail(b"drv-virtio-net: bad bootstrap\n");
++    };
++    let window = u64::from(boot.layout.len);
++    let Some(irq) = valid(interrupt_create(resource, boot.irq)) else {
++        fail(b"drv-virtio-net: interrupt create failed\n");
++    };
++    if !valid(resource_mint_mmio(resource, boot.layout.base, window))
++        .is_some_and(|registers| map(registers, REGISTERS_VA, window, VmarFlags::DEVICE))
++    {
++        fail(b"drv-virtio-net: register map failed\n");
++    }
++    let Ok(len) = region_len() else {
++        fail(b"drv-virtio-net: bad region layout\n");
++    };
++    let (dma, phys) = vmo_create_contiguous(len as u64);
++    if !valid(dma).is_some_and(|dma| map(dma, DMA_VA, len as u64, VmarFlags(0))) {
++        fail(b"drv-virtio-net: no DMA memory\n");
++    }
++    // SAFETY: both ranges were just mapped, for this process's whole life, and are used only
++    // through these two values; `decode` checked the layout against the window.
++    let (registers, mut mem) =
++        unsafe { (PciWindow::new(REGISTERS_VA), Dma::new(DMA_VA, phys, len)) };
++    let mut io = PciTransport::new(registers, boot.layout, ids::NETWORK);
++
++    let Some(port) = valid(port_create()) else {
++        fail(b"drv-virtio-net: port create failed\n");
++    };
++    let irq_koid = handle_koid(irq);
++    if port_bind(port, irq) != 0 || port_bind(port, admin) != 0 {
++        fail(b"drv-virtio-net: port bind failed\n");
++    }
++    let Ok(mut net) = Net::start(&mut io, &mut mem) else {
++        fail(b"drv-virtio-net: device refused\n");
++    };
++    note(b"drv-virtio-net: online\n");
++
++    let mut admin_open = true;
++    let mut link: Option<Link> = None;
++    // Transmit buffers whose frames came from a channel that has since been replaced: their
++    // completions answer nobody.
++    let (mut sent, mut stale) = (0u32, 0u32);
++    let mut frame = [0u8; FRAME_MAX];
++    let mut held: Option<Received> = None;
++    loop {
++        if admin_open {
++            let (grant, open) = take_grant(admin);
++            if let Some(channel) = grant {
++                stale = sent;
++                link = None;
++                link = Link::open(port, channel, net.mac());
++                note(if link.is_some() {
++                    b"drv-virtio-net: frame channel open\n"
++                } else {
++                    b"drv-virtio-net: frame channel refused\n"
++                });
++            }
++            if !open {
++                admin_open = false;
++                let _ = port_unbind(port, admin);
++                let _ = handle_close(admin);
++            }
++        }
++
++        // Finished transmissions, answered in the order netstack sent them.
++        loop {
++            let slot = match net.reclaim(&mut mem) {
++                Ok(Some(slot)) => slot,
++                Ok(None) => break,
++                Err(_) => fail(b"drv-virtio-net: transmit queue corrupt\n"),
++            };
++            let bit = 1 << slot;
++            sent &= !bit;
++            if stale & bit != 0 {
++                stale &= !bit;
++            } else if let Some(open) = &mut link {
++                let done = open.provider.tx_done(TxStatus::HandedToBus);
++                if !open.write(done) {
++                    link = None;
++                }
++            }
++        }
++
++        // Netstack's messages. While every transmit buffer is out they wait in the channel, whose
++        // depth netstack's credit bounds.
++        while net.can_send() {
++            let Some(open) = &mut link else { break };
++            let mut wire = [0u8; FRAME_MAX + HEADER_LEN];
++            let Some((n, extra)) =
++                channel_try_read_with_handle(open.channel, wire.as_mut_ptr(), wire.len())
++            else {
++                break;
++            };
++            if let Some(extra) = valid(extra) {
++                let _ = handle_close(extra);
++            }
++            let message = wire.get(..n).and_then(|bytes| decode(bytes, 0).ok());
++            let ok = match message {
++                Some(message) if open.provider.accept(&message).is_ok() => match message.body {
++                    Body::TxFrame(frame) => match net.send(&mut io, &mut mem, frame) {
++                        Some(slot) => {
++                            sent |= 1 << slot;
++                            true
++                        }
++                        None => {
++                            let done = open.provider.tx_done(TxStatus::Dropped);
++                            open.write(done)
++                        }
++                    },
++                    Body::QueryCounters => {
++                        let counters = open.provider.counters_frame();
++                        open.write(counters)
++                    }
++                    _ => true,
++                },
++                _ => false,
++            };
++            if !ok {
++                note(b"drv-virtio-net: frame channel closed\n");
++                stale = sent;
++                link = None;
++            }
++        }
++
++        // The network's frames.
++        loop {
++            if held.is_none() {
++                held = match net.receive(&mut mem, &mut frame) {
++                    Ok(received) => received,
++                    Err(_) => fail(b"drv-virtio-net: receive queue corrupt\n"),
++                };
++            }
++            let Some(received) = held else { break };
++            if let Some(open) = &mut link {
++                let ok = match received.len {
++                    Some(_) if open.provider.rx_outstanding() >= RX_CREDIT as u32 => break,
++                    Some(len) => {
++                        let rx = open.provider.send_rx(&frame[..len]);
++                        open.write(rx)
++                    }
++                    None => {
++                        open.provider.note_rx_bad();
++                        true
++                    }
++                };
++                if !ok {
++                    stale = sent;
++                    link = None;
++                }
++            }
++            net.release(&mut io, &mut mem, received.slot);
++            held = None;
++        }
++
++        if port_wait(port) == irq_koid {
++            // Unmask before looking at the queues, so a completion in between interrupts again.
++            interrupt_wait(irq);
++            acknowledge_interrupt(&mut io);
++            interrupt_complete(irq);
++        }
++    }
++}
+diff --git a/userland/servers/netstack/Cargo.toml b/userland/servers/netstack/Cargo.toml
+index 4c89bf0a..f5462eab 100644
+--- a/userland/servers/netstack/Cargo.toml
++++ b/userland/servers/netstack/Cargo.toml
+@@ -10,7 +10,7 @@ version.workspace = true
+ [dependencies]
+ kumo-netstack = { path = "../../../lib/kumo-netstack" }
+ 
+-[target.'cfg(target_arch = "aarch64")'.dependencies]
++[target.'cfg(any(target_arch = "aarch64", target_os = "none"))'.dependencies]
+ kumo-abi.workspace = true
+ kumo-ipc.workspace = true
+ kumo-rt = { path = "../../kumo-rt" }
+diff --git a/userland/servers/netstack/build.rs b/userland/servers/netstack/build.rs
+new file mode 100644
+index 00000000..3c182dfd
+--- /dev/null
++++ b/userland/servers/netstack/build.rs
+@@ -0,0 +1,23 @@
++//! AMD64 builds link this program as a fixed-address native KUMO image (PLAN/026 U3a): the x86
++//! user linker script and no PIE, as `hello` and Sora do. arm64 builds are untouched.
++use std::{env, path::PathBuf};
++
++fn main() {
++    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
++    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
++    if target_os == "none" && target_arch == "x86_64" {
++        let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
++        let mut linker = manifest.clone();
++        while !linker.join("kumo-user-x86.ld").exists() {
++            assert!(
++                linker.pop(),
++                "kumo-user-x86.ld not found above {}",
++                manifest.display()
++            );
++        }
++        let linker = linker.join("kumo-user-x86.ld");
++        println!("cargo:rustc-link-arg-bins=-T{}", linker.display());
++        println!("cargo:rustc-link-arg-bins=-no-pie");
++        println!("cargo:rerun-if-changed={}", linker.display());
++    }
++}
+diff --git a/userland/servers/netstack/src/lib.rs b/userland/servers/netstack/src/lib.rs
+index 41070320..f271c974 100644
+--- a/userland/servers/netstack/src/lib.rs
++++ b/userland/servers/netstack/src/lib.rs
+@@ -747,11 +747,13 @@ impl Server {
+                 slot.wire_icmp = Some(sockets.add(wire_icmp_socket(slot.port)));
+             }
+         }
++        // Room for a whole RX credit window, as the wire UDP sockets have: forged replies in the
++        // same turn must not push out the valid one.
+         let dns_udp = {
+             let socket = udp::Socket::new(
+                 udp::PacketBuffer::new(
+-                    leak(udp::PacketMetadata::EMPTY, UDP_METADATA),
+-                    leak(0u8, DNS_UDP_BUFFER),
++                    leak(udp::PacketMetadata::EMPTY, WIRE_UDP_RX_METADATA),
++                    leak(0u8, WIRE_UDP_RX_BUFFER),
+                 ),
+                 udp::PacketBuffer::new(
+                     leak(udp::PacketMetadata::EMPTY, UDP_METADATA),
+diff --git a/userland/servers/netstack/src/main.rs b/userland/servers/netstack/src/main.rs
+index 08e7da74..e68cf1ae 100644
+--- a/userland/servers/netstack/src/main.rs
++++ b/userland/servers/netstack/src/main.rs
+@@ -287,11 +287,11 @@ fn close_frame(frame: &mut Option<Frame>, server: &mut Server, port: Handle) {
+ /// the channel already drained returns instead of parking netstack on an empty channel.
+ fn serve_frame(frame: &mut Option<Frame>, server: &mut Server, port: Handle, now: u64) {
+     let mut bytes = [0u8; FRAME_MAX + HEADER_LEN];
+-    for turn in 0..RX_CREDIT {
++    for _ in 0..RX_CREDIT {
+         let Some(f) = frame.as_ref() else {
+             return;
+         };
+-        let Some((n, raw)) = read_frame_message(f.channel, &mut bytes, turn == 0) else {
++        let Some((n, raw)) = read_frame_message(f.channel, &mut bytes) else {
+             return;
+         };
+         if n > bytes.len() {
+@@ -303,18 +303,8 @@ fn serve_frame(frame: &mut Option<Frame>, server: &mut Server, port: Handle, now
+ }
+ 
+ /// One frame-channel message: `Some((len, handle))`, or `None` when nothing is pending.
+-/// aarch64 reads with `CHANNEL_READ_NONBLOCK`; elsewhere the first read of a wake blocks as
+-/// before and the drain stops there.
+-fn read_frame_message(channel: Handle, bytes: &mut [u8], first: bool) -> Option<(usize, u64)> {
+-    #[cfg(target_arch = "aarch64")]
+-    {
+-        let _ = first;
+-        kumo_rt::channel_try_read_with_handle(channel, bytes.as_mut_ptr(), bytes.len())
+-    }
+-    #[cfg(not(target_arch = "aarch64"))]
+-    {
+-        first.then(|| channel_read_with_handle(channel, bytes.as_mut_ptr(), bytes.len()))
+-    }
++fn read_frame_message(channel: Handle, bytes: &mut [u8]) -> Option<(usize, u64)> {
++    kumo_rt::channel_try_read_with_handle(channel, bytes.as_mut_ptr(), bytes.len())
+ }
+ 
+ fn serve_frame_message(
+diff --git a/userland/servers/netstack/src/tests.rs b/userland/servers/netstack/src/tests.rs
+index 674fd393..ac6eb69e 100644
+--- a/userland/servers/netstack/src/tests.rs
++++ b/userland/servers/netstack/src/tests.rs
+@@ -3161,3 +3161,26 @@ fn a_dns_lookup_without_a_grant_is_named() {
+         Status::InvalidArgument
+     );
+ }
++
++/// One turn can hand the stack a whole RX credit window, so the valid reply must survive at the
++/// end of one, however many forged ones came first.
++#[test]
++fn a_dns_reply_survives_a_window_of_forged_ones() {
++    let mut server = Server::new(clock::now());
++    server.attach_wire(clock::now(), WIRE_MAC, WIRE_IP, 24);
++    dns_grant(&mut server, false);
++    let mut c = Client::open(&mut server);
++    let (txid, question) = dns_start(&mut server, &mut c, b"reject.test");
++    let answers = dns_a_answer(30, DNS_A_ADDR);
++    let good = dns_reply_wire(txid, &question, DNS_FLAGS_OK, 1, &answers);
++    let forged = dns_reply_wire(txid ^ 1, &question, DNS_FLAGS_OK, 1, &answers);
++    for _ in 1..kumo_netstack::budget::RX_CREDIT {
++        dns_push(&mut server, &forged);
++    }
++    dns_push(&mut server, &good);
++    dns_run(&mut server, 5);
++    assert_eq!(
++        resolve(&mut c, &mut server, b"reject.test").status,
++        Status::Ok
++    );
++}
+diff --git a/userland/sora/src/main.rs b/userland/sora/src/main.rs
+index 6126a81e..0c02c217 100644
+--- a/userland/sora/src/main.rs
++++ b/userland/sora/src/main.rs
+@@ -2678,7 +2678,8 @@ const CONTROL_DHCP_TAG: u8 = b'D';
+ /// flags u8 (bit 0 = TCP fallback allowed).
+ const CONTROL_RESOLVER_TAG: u8 = b'R';
+ /// The NET11 policy: 0 keeps the static address; nonzero selects DHCP at the next grant.
+-/// Set by the `netpolicy` shell word only — network configuration is a launcher decision.
++/// Set by the `netpolicy` shell word, and on amd64 by finding a virtio network device — network
++/// configuration is a launcher decision.
+ static NET_POLICY_DHCP: AtomicU32 = AtomicU32::new(0);
+ static NET_POLICY_PORTS: AtomicU32 = AtomicU32::new((67 << 16) | 68);
+ /// NET12 resolver policy: server address, then (udp_port << 16) | tcp_port, then flags
+@@ -2690,7 +2691,8 @@ static NET_DNS_FLAGS: AtomicU32 = AtomicU32::new(0);
+ const WIRE_ADDR: [u8; 4] = [192, 168, 0, 50];
+ const WIRE_PREFIX: u8 = 24;
+ 
+-/// Sora's end of the frame-provider admin channel (usb0's driver); 0 when absent.
++/// Sora's end of the frame-provider admin channel (usb0's driver, or on amd64 the virtio network
++/// driver); 0 when absent.
+ static FRAME_ADMIN: AtomicU32 = AtomicU32::new(0);
+ /// Sora's ends of the drivers' storage control channels, one per storage slot
+ /// (`sora::StorageTransport`: usb0, usb1, host2, then NVMe since J803); 0 = none.
+@@ -13441,6 +13443,20 @@ fn spawn_virtio_disk(initrd: Handle) {
+                     log(b"virtio: PCI console; drv-virtio-console carries the terminal\n");
+                 }
+             }
++            if let Some((resource, bootstrap)) = bus.find(&virtio_pci::NETWORK) {
++                if let Some(admin) = start_virtio_driver(
++                    initrd,
++                    kumo_abi::DRV_VIRTIO_NET_PATH,
++                    b"drv-virtio-net",
++                    resource,
++                    &bootstrap.encode(),
++                ) {
++                    FRAME_ADMIN.store(admin.0, Ordering::Relaxed);
++                    // The network is the host's, and so are its addresses.
++                    NET_POLICY_DHCP.store(1, Ordering::Relaxed);
++                    log(b"virtio: PCI network device; drv-virtio-net serves frames\n");
++                }
++            }
+         }
+     }
+     let Some(window) = board().and_then(|board| board.spec().virtio_mmio) else {
+diff --git a/userland/sora/src/virtio_pci.rs b/userland/sora/src/virtio_pci.rs
+index 008d1089..a3f9b93c 100644
+--- a/userland/sora/src/virtio_pci.rs
++++ b/userland/sora/src/virtio_pci.rs
+@@ -16,8 +16,8 @@ use kumo_pcie::function::{
+     COMMAND_MEMORY, CONFIG_LEN, DEVICES, FUNCTIONS,
+ };
+ use kumo_rt::{handle_close, resource_create_child, resource_mint_mmio, vmar_map, vmar_unmap};
+-use kumo_virtio::pci::{is_block, is_console, locate, Bootstrap, PciTransport, Window};
+-use kumo_virtio::{block, device_features, ids};
++use kumo_virtio::pci::{is_block, is_console, is_net, locate, Bootstrap, PciTransport, Window};
++use kumo_virtio::{block, device_features, ids, net};
+ use niji_loader::acpi::mcfg::{find_segment, EcamWindow};
+ use niji_loader::acpi::{RootTable, Rsdp, SdtHeader, RSDP_V2_MIN_LEN, SDT_HEADER_LEN};
+ 
+@@ -172,6 +172,14 @@ pub const CONSOLE: Kind = Kind {
+     missing: b"virtio: no console on PCI bus 0\n",
+ };
+ 
++pub const NETWORK: Kind = Kind {
++    matches: is_net,
++    id: ids::NETWORK,
++    irq: x86_msi::FIRST_VECTOR + 2,
++    refuse: |features| (features & net::FEATURE_MAC == 0).then_some(b"no address of its own"),
++    missing: b"virtio: no network device on PCI bus 0\n",
++};
++
+ /// Bus 0's configuration space, mapped for as long as this lives.
+ pub struct Bus {
+     root: Handle,
+diff --git a/xtask/src/main.rs b/xtask/src/main.rs
+index a9e45111..1b568d58 100644
+--- a/xtask/src/main.rs
++++ b/xtask/src/main.rs
+@@ -2044,9 +2044,10 @@ fn build_x86_user_bin(root: &Path, package: &str) -> Result<Vec<u8>, String> {
+ 
+ /// The AMD64 boot initrd: the first-light program, the supervisor and (j913, U3a) the
+ /// architecture-neutral services Sora starts — svc-health, ttyd, drv-blk + fatfs over a FAT32
+-/// image, identityd and its files, the Lua REPL and the small tools. Board drivers (Mali, xHCI,
+-/// NVMe, I2C-HID, thermal, PL011, AX88 netstack), the graphics clients, relibc/std programs and
+-/// the Linux persona stay arm64-only for now.
++/// image, identityd and its files, the Lua REPL and the small tools; and the VirtIO drivers with
++/// what they serve (redoxfsd, netstack, netprobe). Board drivers (Mali, xHCI, NVMe, I2C-HID,
++/// thermal, PL011, AX88), the graphics clients, relibc/std programs and the Linux persona stay
++/// arm64-only for now.
+ fn build_x86_initrd(root: &Path) -> Result<Vec<u8>, String> {
+     let hello = build_x86_hello_image(root)?;
+     let sora = build_x86_sora_image(root)?;
+@@ -2055,6 +2056,9 @@ fn build_x86_initrd(root: &Path) -> Result<Vec<u8>, String> {
+     let drv_blk = build_x86_user_bin(root, "drv-blk")?;
+     let drv_virtio_blk = build_x86_user_bin(root, "drv-virtio-blk")?;
+     let drv_virtio_console = build_x86_user_bin(root, "drv-virtio-console")?;
++    let drv_virtio_net = build_x86_user_bin(root, "drv-virtio-net")?;
++    let netstack = build_x86_user_bin(root, "netstack")?;
++    let netprobe = build_x86_user_bin(root, "netprobe")?;
+     let fatfs = build_x86_user_bin(root, "fatfs")?;
+     let redoxfsd = build_x86_user_bin(root, "redoxfsd")?;
+     let redoxprobe = if redoxprobe_wanted()? {
+@@ -2083,6 +2087,9 @@ fn build_x86_initrd(root: &Path) -> Result<Vec<u8>, String> {
+             kumo_abi::DRV_VIRTIO_CONSOLE_PATH,
+             drv_virtio_console.as_slice(),
+         ),
++        (kumo_abi::DRV_VIRTIO_NET_PATH, drv_virtio_net.as_slice()),
++        (kumo_abi::initrd::NETSTACK_PATH, netstack.as_slice()),
++        (kumo_abi::initrd::NETPROBE_PATH, netprobe.as_slice()),
+         (FATFS_PATH, fatfs.as_slice()),
+         (kumo_abi::REDOXFSD_PATH, redoxfsd.as_slice()),
+         (FAT32_IMG_PATH, fat32_img.as_slice()),

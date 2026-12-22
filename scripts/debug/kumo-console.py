@@ -4,7 +4,7 @@
   build  Make a throwaway root password under --out (never printed), build KUMO's amd64
          image with it through KUMO_SHADOW, keep that staged ESP and a serving disk (serve.img,
          for KUMO_CONSOLE host images) under --out, and rebuild the normal image so the test account never reaches kumo-esp or the appliance.
-  test   Boot six guests under QEMU at once. `serve` carries `options = kumo.serve`: it must
+  test   Boot seven guests under QEMU at once. `serve` carries `options = kumo.serve`: it must
          reach the login prompt, take a login and run commands, hold idle for --hold
          seconds, then still answer. `halt` has no option: it must still print the Phase 2
          marker, so the Phase 2 gate keeps its meaning. `disk` adds a FAT32 data disk: KUMO
@@ -15,10 +15,12 @@
          flush, and must report the SHA-256 computed here from the seed. `vcon` adds a virtio
          console and does everything there: log in, hold idle, and read a 64 KiB file back
          byte for byte, with no kernel log in between. COM1 must share the session, and must
-         keep working while the host leaves the virtio console unread.
+         keep working while the host leaves the virtio console unread. `net` adds a network
+         device: KUMO must lease an address, look a name up and have 1 MiB echoed back exactly
+         by kumo-peer.py within 15 s.
 
-Needs build/kumo-patches/0001 to 0006 applied to vendor/kumo, and mtools. Exit status 0 means
-every check passed. Transcripts land in --out/{serve,halt,disk,rodisk,data,data-after,vcon}.log;
+Needs build/kumo-patches/0001 to 0007 applied to vendor/kumo, and mtools. Exit status 0 means
+every check passed. Transcripts land in --out/{serve,halt,disk,rodisk,data,data-after,vcon,net}.log;
 vcon's COM1 is in vcon-com1.log.
 """
 import argparse
@@ -45,13 +47,14 @@ HALT_MARKER = b"x86_64 MUREX userland online: Sora serving; HALTING."
 LIVE_MARKER = b"x86_64 MUREX userland online: Sora serving; console live."
 # TOWER lines are the kernel's crash reports; vec=0x3 is its own breakpoint self-test.
 CRASHES = (b"TOWER: KERNEL PANIC", b"x86: fatal exception", b"MUREX userland ended")
+GUEST_MAC = "52:54:00:4b:4d:02"
 PROMPT = "\u27c1".encode()
 DATA_BYTES = 64 << 20
 REDOX_MIB = 160  # room for the 64 MiB pattern and RedoxFS's copy-on-write garbage
 DATA_FILE = "/media/DISK/DATA.TXT"
 # QEMU's trace of a message with vector 0x32, the first of kumo_abi::sys::x86_msi.
-# The console gets the next vector, 0x33.
-MSI_TRACE = re.compile(r"apic_deliver_irq .*\bvector (50|51)\b")
+# The console gets the next vector, 0x33, and the network 0x34.
+MSI_TRACE = re.compile(r"apic_deliver_irq .*\bvector (5[0-2])\b")
 FIRMWARE = (
     (Path("/usr/share/OVMF/OVMF_CODE_4M.fd"), Path("/usr/share/OVMF/OVMF_VARS_4M.fd")),
     (Path("/opt/homebrew/share/qemu/edk2-x86_64-code.fd"), Path("/opt/homebrew/share/qemu/edk2-i386-vars.fd")),
@@ -380,6 +383,46 @@ def vcon_checks(guest, password, hold):
     yield from alive(guest)
 
 
+def net_disk(work):
+    """QEMU arguments for a network device on QEMU's own private network, which leases the guest
+    an address and passes connections to 10.0.2.2 on to this machine's loopback, where the peer
+    listens."""
+    peer = subprocess.Popen([sys.executable, str(ROOT / "scripts/debug/kumo-peer.py")],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    return ["-netdev", "user,id=net,restrict=off", "-device",
+            f"virtio-net-pci,netdev=net,mac={GUEST_MAC},disable-legacy=on,mq=off",
+            "-trace", "apic_deliver_irq", "-D", str(work / "trace.log")], peer
+
+
+def reach(guest, arguments, verdict):
+    """Run KUMO's lookup-and-echo check; returns whether it ended in `verdict`, and its output."""
+    start = guest.send(f"net netprobe reach {arguments}")
+    return guest.wait(f"\nnetprobe: reach {verdict}".encode(), 40, start), guest.data[start:]
+
+
+def net_checks(guest, password, hold):
+    peer = guest.text
+    dns, echo = peer.stdout.readline().split()[1:]
+    yield from login(guest, password)
+    yield "network device found", b"drv-virtio-net serves frames" in guest.data
+    yield "resolver granted", guest.wait(
+        b"dns server granted", 10, guest.send(f"netpolicy dns 10.0.2.2 {dns} {dns} off"))
+    # The first use starts netstack, so this covers the lease, the lookup and the transfer.
+    passed, output = reach(guest, f"host.kimbap {echo} 1024", "PASS")
+    yield "address leased over DHCP", b"netstack: dhcp lease 10.0.2.15/24 router 10.0.2.2" in output
+    timing = re.search(rb"reach host\.kimbap 10\.0\.2\.2 looked up in (\d+) ms, 1024 KiB echoed by (\d+) ms", output)
+    yield (f"name looked up and 1 MiB echoed exactly by {timing[2].decode()} ms" if timing else "lookup and echo",
+           passed and bool(timing))
+    yield "peer saw the same bytes", peer.stdout.readline().split() == [
+        "echo", str(1 << 20), hashlib.sha256(bytes(((i & 255) * 13 + (i >> 8 & 255)) & 255
+                                                    for i in range(1 << 16)) * 16).hexdigest()]
+    failed, output = reach(guest, f"absent.kimbap {echo}", "FAIL")
+    yield "an unknown name is refused", failed and b"NotFound" in output
+    messages = guest.messages(52)
+    yield f"MSI-X messages delivered ({messages})", messages > 0
+    yield from alive(guest)
+
+
 def rodisk_checks(guest, password, hold):
     yield from login(guest, password)
     # The boot disk is refused for the same reason, and first.
@@ -443,6 +486,8 @@ def lane(name, staged, options, checks, password, args, prepare=None, virtio_con
                     break
         finally:
             guest.close()
+            if isinstance(text, subprocess.Popen):
+                text.communicate()
     print("\n".join(lines))
     return "FAIL" not in "".join(lines)
 
@@ -462,6 +507,7 @@ def test(args):
                             lambda work: fat_disk(work, "readonly=on")),
                 pool.submit(lane, "vcon", keep / "esp", "kumo.serve", vcon_checks, password, args,
                             lambda work: fat_disk(work, "readonly=off"), True),
+                pool.submit(lane, "net", keep / "esp", "kumo.serve", net_checks, password, args, net_disk),
                 pool.submit(data_lane, keep, password, args)]
         ok = all([run.result() for run in runs])
     print("console PASS" if ok else "console FAIL")

@@ -202,7 +202,7 @@ fi
 grep -qx 'CONFIG_FEATURE_WGET_LONG_OPTIONS=y' "$busybox/.config" ||
     fail "BusyBox must support wget --post-file for discovery uploads"
 build_busybox -j"$jobs" busybox
-for tool in kvm-probe/kvm-probe tools/kimbap-stamp tools/kimbap-init tools/kimbap-console; do
+for tool in kvm-probe/kvm-probe tools/kimbap-stamp tools/kimbap-init tools/kimbap-console tools/kimbap-net; do
     x86_64-linux-gnu-gcc -static -s -O2 -Wall -Wextra -Werror -ffile-prefix-map="$root=/src/kimbap" \
         -o "$work/${tool#*/}" "$root/host/$tool.c"
 done
@@ -234,7 +234,7 @@ env HOME="$work" CARGO_HOME="$work/cargo-home" CARGO_TARGET_DIR="$work/crosvm-ta
     AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
     BINDGEN_EXTRA_CLANG_ARGS="--target=x86_64-linux-gnu -I/usr/x86_64-linux-gnu/include" \
     RUSTFLAGS="-C target-feature=+crt-static --cfg getrandom_backend=\"linux_raw\" --remap-path-prefix=$crosvm_source=/build/crosvm --remap-path-prefix=$work=/build/kimbap" \
-    cargo build --quiet --offline --locked --release --no-default-features --target x86_64-unknown-linux-gnu \
+    cargo build --quiet --offline --locked --release --no-default-features --features net --target x86_64-unknown-linux-gnu \
         --jobs "$jobs" --manifest-path "$crosvm_source/src/Cargo.toml" \
         --config "source.crates-io.replace-with='vendored'" \
         --config "source.vendored.directory='$crosvm_source/vendor'"
@@ -269,6 +269,7 @@ file /bin/kimbap-discover $root/host/initramfs/discover 0755 0 0
 file /bin/kimbap-kvm-probe $work/kvm-probe 0755 0 0
 file /bin/kimbap-stamp $work/kimbap-stamp 0755 0 0
 file /bin/kimbap-console $work/kimbap-console 0755 0 0
+file /bin/kimbap-net $work/kimbap-net 0755 0 0
 file /bin/crosvm $work/crosvm 0755 0 0
 dir /var 0755 0 0
 dir /var/empty 0755 0 0

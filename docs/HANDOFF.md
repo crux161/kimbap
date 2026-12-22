@@ -21,7 +21,7 @@ Nearly all of the boot time is the kernel. The boot clock starts in early kernel
 - `/init` is `host/tools/kimbap-init.c`, a static C PID 1. It moves `/` off the initramfs `rootfs` mount (see the pitfalls below), runs `/etc/kimbap/startup`, and reaps every process. A console shell takes over when startup finishes, and a failed startup prints `KIMBAP_STARTUP_FAILED` first. `SIGTERM` powers off and Ctrl-Alt-Del reboots, after a 3 s grace period. A shell that keeps exiting immediately causes a power-off rather than a loop.
 - `host/initramfs/startup` mounts the pseudo-filesystems, runs the KVM probe, and launches crosvm. Every marker it prints goes to `/run/kimbap-phase1.log` on `CLOCK_BOOTTIME`.
 - `host/kvm-probe/kvm-probe.c` opens `/dev/kvm` and checks API version 12. It runs a real-mode guest through one port write and HLT. The roadmap names `kvm-ioctls` (Rust) for the probe. The C version makes the same calls, and swapping it is optional.
-- crosvm is pinned in `build/crosvm.lock` (crosvm `c3078afcdee8`, Minijail `7845d899`). It is headless with `--no-default-features` and its default Minijail sandbox, and the seccomp policies are compiled in. It ships as a 9.8 MB static PIE, so there is no shared-library closure. `make fetch-crosvm` is the only networked step. It vendors crates against crosvm's `Cargo.lock`, and the build is `--offline --locked`.
+- crosvm is pinned in `build/crosvm.lock` (crosvm `c3078afcdee8`, Minijail `7845d899`). It is headless with `--no-default-features` (plus `--features net` since the network slice) and its default Minijail sandbox, and the seccomp policies are compiled in. It ships as a 9.8 MB static PIE, so there is no shared-library closure. `make fetch-crosvm` is the only networked step. It vendors crates against crosvm's `Cargo.lock`, and the build is `--offline --locked`.
 - `host/l2-guest/guest.S` is a 4.7 KB ELF that prints `KIMBAP_L2_READY` on COM1 and asks the i8042 for a reset.
 - Discovery and verification images POST `/run/kimbap-phase1.log` (prefixed `phase1`) with their hardware report.
 
@@ -146,7 +146,7 @@ The driver never gets configuration space or the MSI-X table. It does get bus ma
 
 `make kumo-console` also boots a guest with a FAT32 data disk and one with that disk read-only. The first reads a 64 KiB random file back exactly, with MSI-X messages counted in QEMU's trace and no request waiting for the driver's 3 s watchdog. With interrupt delivery deliberately broken the lane fails. With every interrupt rerouted through the self-IPI it passes. Normal runs should not reach the self-IPI, because the driver has one request in flight at a time.
 
-The arm64 MMIO path shares the changed driver, and KUMO's `scripts/redoxfs-smoke.py --persist` passes all five of its boots with `0004` to `0006` applied. That test needs the arm64 inputs a clean clone lacks (listed above).
+The arm64 MMIO path shares the changed driver, and KUMO's `scripts/redoxfs-smoke.py --persist` passes all five of its boots with `0004` to `0006` applied. (It has not been rerun with `0007`, which does not touch the block path.) That test needs the arm64 inputs a clean clone lacks (listed above).
 
 Limits: one disk, bus 0 only, one queue, and one vector. A device without MSI-X is skipped, and there is no INTx fallback.
 
@@ -196,12 +196,39 @@ Limits:
 - *It is not faster than COM1 yet.* Terminal output is written to both, so COM1 sets the pace. The slow echo of pasted input described above applies here too.
 - *One port, no resize.* `MULTIPORT` and `SIZE` are not negotiated.
 
+### `virtio-net` and the private network
+
+`build/kumo-patches/0007-x86-virtio-net.patch` gives amd64 KUMO a network device, and `host/tools/kimbap-net.c` gives the host the other end.
+
+| Piece | What it does |
+| --- | --- |
+| `kumo-virtio` `net.rs`, `buffers.rs` | one queue pair with 32 receive and 16 transmit buffers and no offload, tested on the host. The console now shares the buffer code |
+| `drv-virtio-net` | hands Ethernet frames to KUMO's `netstack`, the way its USB Ethernet driver does. It gets the register pages and MSI-X vector `0x34` |
+| `userland/sora/src/virtio_pci.rs` | finds the device on PCI bus 0 and refuses one without a MAC address |
+| `netprobe reach <name> <port> [KiB]` | lease, lookup, and a TCP echo compared byte for byte, within 15 s |
+| `kimbap-net LABEL COMMAND...` | makes the bridge and TAP over rtnetlink, passes the open TAP to the command (`@TAP@`, `@MAC@`), and serves DHCP and DNS as an unprivileged, chrooted child. `-e` adds the echo server and the 15 s verdict |
+
+The network is pinned: bridge `kimbap0` at 10.77.0.1/24, guest 10.77.0.2 with MAC `52:54:00:4b:4d:02`, MTU 1500, and one DNS name, `host.kimbap`. It is private. The lease names no router, and the host forwards nothing. `kimbap-net` reports uplink, carrier and lease separately (`KIMBAP_NET_STATE`). The TAP device is created with the host's privileges and only its open descriptor reaches crosvm, which keeps its own network jail. `vhost-net` stays off.
+
+KUMO must be told its resolver before the first `net` command: `netpolicy dns 10.77.0.1 53 53 off`. It ignores the DNS server in the lease, because KUMO treats the resolver as an explicit grant. Whether a lease should be able to grant it is a KUMO decision.
+
+One KUMO bug turned up. `netstack`'s resolver socket held four replies, while one turn can deliver 32 frames, so four forged replies arriving together pushed out the valid one. `0007` sizes the socket for a whole window, with a test that fails without the change.
+
+Checks that pass: the QEMU lane, with 1 MiB; KUMO's own TCP and DNS network campaigns over a real TAP in a container; and the network stack being killed and restarted twice with the driver still running. Two broken drivers fail as they should: one that never returns receive buffers, and one that never reports a frame as sent.
+
+The arm64 image shares `netstack`, so KUMO's `scripts/netstack-smoke.py` was run too. Its six network and restart cases pass. Its last case, `fsmeta`, fails three file-lock conflict checks (`lock conflict ex`, `lock conflict sh`, `lock ex vs sh`). It fails the same three at the pinned commit with only `0001` applied, so the Phase 3 patches are not the cause. Both runs used the same relibc copy and lock files, so a mismatch in those inputs is still possible.
+
+It passes under jailed crosvm on the NUC in 3 of 3 AMT cold boots on 2026-12-21. KUMO opened the link, and its first DHCP request followed within 31 ms. Measured from that request, the lease took at most 4 ms, the lookup was done by 1.21 s, and 4 MiB had been echoed back exactly by 4.73 to 4.88 s. That is inside the roadmap's 15 s. Why the lookup takes 1.2 s has not been looked into; it takes about as long over a TAP in a container. As before, three boots are not a 10-run gate, so `phase1.py` prints `gate FAIL: 3/3`.
+
+Limits: no route to the outside, one device, one queue pair, no offload, and no IPv6 on the host side. Nothing changes the MTU at run time.
+
 **Next slices, in order**
 
-1. **TAP networking, then vsock and Baton,** one driver at a time as the roadmap says.
-2. **The rest of the Phase 3 gate:** 30 minutes of I/O, and 10 poweroff and 10 reboot cycles, which first need `system_off` and `system_reset` on x86.
+1. **Routed networking** (the roadmap's NAT profile): `CONFIG_NF_TABLES`, `CONFIG_NF_CONNTRACK`, `CONFIG_NFT_MASQ`, forwarding, a router and a real resolver in the lease, and an uplink. This changes the kernel recipe. The bridged Ethernet profile and Wi-Fi come after it.
+2. **vsock and Baton,** one driver at a time as the roadmap says.
+3. **The rest of the Phase 3 gate:** 30 minutes of I/O, and 10 poweroff and 10 reboot cycles, which first need `system_off` and `system_reset` on x86.
 
-Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines, `0004` is 1,970, `0005` is 500 and `0006` is 1,900.
+Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines, `0004` is 1,970, `0005` is 500, `0006` is 1,900 and `0007` is 2,000.
 
 ## Still open from Phase 2
 
