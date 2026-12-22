@@ -1,6 +1,6 @@
 // Give a command's guest a private network: a bridge, a TAP and the services on it.
 //
-//   kimbap-net [-e] [-n NAME=ADDRESS] [-s STATE] [-u UPLINK -r RESOLVER] LABEL COMMAND [ARG...]
+//   kimbap-net [-e] [-l SECONDS] [-n NAME=ADDRESS] [-s STATE] [-u UPLINK -r RESOLVER] LABEL COMMAND [ARG...]
 //
 // Makes the bridge kimbap0 at 10.77.0.1/24 with one TAP port, then runs COMMAND
 // with each "@TAP@" in ARG replaced by the TAP's file descriptor and "@MAC@" by
@@ -23,6 +23,8 @@
 //
 // -s keeps the state of the network in the file STATE, as Baton's GetNetworkState
 // reports it (baton/protocol/README.md), and holds a lock on it while that is true.
+//
+// -l makes the lease shorter than an hour, so that the guest renews it more often.
 //
 // With -e, for tests and without -u, there is also a TCP echo server on port 7, and success
 // needs the guest to take a lease, look host.kimbap up and finish an echo within
@@ -66,7 +68,6 @@
 #define MTU 1500
 #define GUEST_MAC "52:54:00:4b:4d:02"
 #define NAME "\4host\6kimbap"
-#define LEASE_SECONDS 3600
 #define ECHO_PORT 7
 #define READY_SECONDS 15.0
 #define NOBODY 65534
@@ -81,6 +82,7 @@ static const char *uplink;   // NULL for a network that ends at the bridge
 static uint32_t resolver;    // where the uplink's DNS server is
 static struct in_addr extra;  // what -n names, and its name in DNS form
 static uint8_t extra_name[256];
+static uint32_t lease_seconds = 3600;
 static bool made;            // this process owns the bridge and the rules
 static int published = -1;   // what -s names
 
@@ -394,7 +396,7 @@ static void serve_dhcp(int fd)
     if (answer != NAK) {
         uint32_t yours = htonl(GUEST_IP);
         memcpy(out + 16, &yours, sizeof(yours));
-        at = add_option(out, at, 51, LEASE_SECONDS);
+        at = add_option(out, at, 51, lease_seconds);
         at = add_option(out, at, 1, ~0u << (32 - PREFIX));
         at = add_option(out, at, 6, HOST_IP);
         if (uplink)
@@ -672,9 +674,11 @@ int main(int argc, char **argv)
     bool test = false, valid = true;
     const char *state_file = NULL;
     struct in_addr server = { 0 };
-    for (int option; (option = getopt(argc, argv, "+en:s:u:r:")) != -1;)
+    for (int option; (option = getopt(argc, argv, "+el:n:s:u:r:")) != -1;)
         if (option == 'e')
             test = true;
+        else if (option == 'l')
+            valid &= (lease_seconds = (uint32_t)strtoul(optarg, NULL, 10)) >= 10;
         else if (option == 'n')
             valid &= name_host(optarg);
         else if (option == 's')
@@ -685,7 +689,7 @@ int main(int argc, char **argv)
             valid &= option == 'r' && inet_pton(AF_INET, optarg, &server) == 1;
     resolver = ntohl(server.s_addr);
     if (!valid || argc - optind < 2 || !uplink != !resolver || (uplink && (test || strlen(uplink) >= IFNAMSIZ))) {
-        fprintf(stderr, "usage: kimbap-net [-e] [-n NAME=ADDRESS] [-s STATE] [-u UPLINK -r RESOLVER] LABEL COMMAND [ARG...]\n");
+        fprintf(stderr, "usage: kimbap-net [-e] [-l SECONDS] [-n NAME=ADDRESS] [-s STATE] [-u UPLINK -r RESOLVER] LABEL COMMAND [ARG...]\n");
         return 2;
     }
     argc -= optind - 1;

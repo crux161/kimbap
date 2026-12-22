@@ -21,7 +21,7 @@
          `reboot`: KUMO must stop the disk, come up again and still report the pattern's
          SHA-256. Then `poweroff` must end QEMU.
 
-Needs build/kumo-patches/0001 to 0010 applied to vendor/kumo, and mtools. Exit status 0 means
+Needs build/kumo-patches/0001 to 0012 applied to vendor/kumo, and mtools. Exit status 0 means
 every check passed. Transcripts land in --out/{serve,halt,disk,rodisk,data,data-after,vcon,net,power}.log;
 vcon's COM1 is in vcon-com1.log.
 """
@@ -39,7 +39,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,6 +52,7 @@ CRASHES = (b"TOWER: KERNEL PANIC", b"x86: fatal exception", b"MUREX userland end
 GUEST_MAC = "52:54:00:4b:4d:02"
 PROMPT = "\u27c1".encode()
 DATA_BYTES = 64 << 20
+PATTERNS = 8  # in a test image
 REDOX_MIB = 160  # room for the 64 MiB pattern and RedoxFS's copy-on-write garbage
 DATA_FILE = "/media/DISK/DATA.TXT"
 # QEMU's trace of a message with vector 0x32, the first of kumo_abi::sys::x86_msi.
@@ -124,8 +125,11 @@ def build(args):
                         "--uuid", "kimbap data disk"], cwd=KUMO, check=True, capture_output=True)
         # For host images: the disk without its trailing zeros, and what it must hold later.
         size = write_head(keep / "redox.img", keep / "data-head.img")
-        seed = secrets.randbits(64)
-        (keep / "pattern").write_text(f"{seed} {pattern_digest(seed)} {size}\n")
+        # Most checks take the first line. The sustained one needs data that keeps changing.
+        seeds = [secrets.randbits(64) for _ in range(PATTERNS)]
+        with ProcessPoolExecutor() as pool:
+            (keep / "pattern").write_text("".join(f"{seed} {digest} {size}\n" for seed, digest in
+                                                  zip(seeds, pool.map(pattern_digest, seeds))))
         # The FAT32 disk and its file for the virtio-console check, the same way.
         with tempfile.TemporaryDirectory() as temp:
             (keep / "text").write_text(make_data_disk(Path(temp) / "text.img"))

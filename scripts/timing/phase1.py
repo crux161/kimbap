@@ -23,6 +23,10 @@ the whole machine off or to reboot it, in turn. Each boot asks this machine whic
 (`GET` on the report's address), has KUMO write 64 MiB first, and checks them again
 before PID 1 acts. The boot after it is the proof: AMT must find the NUC off, or a
 report with a new boot ID must arrive without AMT doing anything.
+
+The nuc lane's --load SECONDS adds one boot in which a single guest works on its
+disk, network, Baton and consoles for that long, and reduces it to load.json. The
+gate needs half an hour.
 """
 
 import argparse
@@ -33,6 +37,7 @@ import http.server
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -45,6 +50,9 @@ GATE_RUNS = 10
 GATE_P95_SECONDS = 0.750
 PHASE2_LIMIT_SECONDS = 30.0
 GATE_CYCLES = 10  # of each kind
+GATE_LOAD_SECONDS = 1800.0
+LOAD_ROUND_LIMIT = 60.0  # a slower round means that something stood still
+LOAD_GROWTH_MIB = 8.0  # in guest RAM after the first tenth of the rounds; a leak adds up to far more
 POWER_OFF_SECONDS = 12.0  # from a report to the NUC being off
 REBOOT_SECONDS = 180.0  # from a report to the next boot asking for its plan
 ROUTE_BYTES = 4 << 20  # what launch_route in host/initramfs/startup sends
@@ -214,6 +222,59 @@ def summarize_cycles(boots, out):
     return good
 
 
+def summarize_load(path, out):
+    """The boot that worked for a long time: one line per round, and a verdict."""
+    row, rounds, done, launch, failure = parse(path, 2), [], None, 0, ""
+    ready, failed = False, []
+    for raw in path.read_text(errors="replace").splitlines():
+        fields = raw.replace("\r", "").split("\t")
+        if fields[0] == "phase1":
+            fields = fields[1:]
+        if len(fields) < 3 or not fields[0].startswith("KIMBAP_"):
+            continue
+        text = fields[3] if len(fields) > 3 else ""
+        if fields[0] == "KIMBAP_LOAD_READY":
+            ready = fields[2] == "sandboxed"
+        elif fields[2] != "load-sandboxed":
+            continue
+        elif fields[0] == "KIMBAP_CONSOLE_LAUNCH":
+            launch += 1
+        elif fields[0].endswith("_FAILED"):
+            failed.append(text)
+        elif fields[0] == "KIMBAP_CONSOLE_LOAD":
+            if found := re.fullmatch(r"round (\d+) write ([\d.]+) s read ([\d.]+) s all ([\d.]+) s, "
+                                     r"guest RAM ([\d.]+) MiB, host free (\d+) MiB", text):
+                rounds.append(dict(zip(("round", "write", "read", "all", "guest_mib", "host_free_mib"),
+                                       map(float, found.groups()))))
+            elif found := re.fullmatch(r"done: (\d+) rounds in ([\d.]+) s, (\d+) lease renewals", text):
+                done = {"rounds": int(found[1]), "seconds": float(found[2]), "renewals": int(found[3])}
+    slowest = max((r["all"] for r in rounds), default=0)
+    if not row["ok"]:
+        failure = row["failure"]
+    elif not ready or failed or not done:
+        failure = (", ".join(failed) or "no KIMBAP_LOAD_READY") + f" after {len(rounds)} rounds"
+    elif launch != 1 or [r["round"] for r in rounds] != list(range(1, done["rounds"] + 1)):
+        failure = f"{launch} launches, {len(rounds)} of {done['rounds']} rounds reported"
+    elif done["seconds"] < GATE_LOAD_SECONDS:
+        failure = f"{done['seconds']:.0f} s is less than {GATE_LOAD_SECONDS:.0f} s"
+    elif not done["renewals"]:
+        failure = "the lease was never renewed"
+    elif slowest > LOAD_ROUND_LIMIT:
+        failure = f"a round took {slowest} s"
+    elif (grown := rounds[-1]["guest_mib"] - rounds[len(rounds) // 10]["guest_mib"]) > LOAD_GROWTH_MIB:
+        failure = f"KUMO's memory grew by {grown:.1f} MiB after the first tenth of the rounds"
+    (out / "load.json").write_text(json.dumps({"pass": not failure, "failure": failure, "done": done, "rounds": rounds},
+                                              indent=1) + "\n")
+    if rounds:
+        first, last = rounds[:len(rounds) // 10 or 1], rounds[-(len(rounds) // 10 or 1):]
+        for key in ("write", "read", "all", "guest_mib", "host_free_mib"):
+            print(f"{key:<14} first tenth {percentile([r[key] for r in first], 0.5):>9.2f}  last tenth "
+                  f"{percentile([r[key] for r in last], 0.5):>9.2f}  max {max(r[key] for r in rounds):>9.2f}")
+    print(f"Sustained I/O gate {'FAIL: ' + failure if failure else 'PASS'}"
+          + (f": {done['rounds']} rounds in {done['seconds']:.0f} s, {done['renewals']} lease renewals" if done else ""))
+    return not failure
+
+
 def percentile(values, fraction):
     """Nearest-rank percentile, so the reported value is an observed run."""
     ordered = sorted(values)
@@ -341,8 +402,10 @@ def run_nuc(args):
     boots += [{"checks": "power", "transition": ("poweroff", "reboot")[n % 2]} for n in range(args.cycles)]
     if args.cycles:
         boots.append({"checks": "none", "transition": "stay"})
+    if args.load:
+        boots.append({"checks": "load", "transition": "stay"})
     for number, boot in enumerate(boots, 1):
-        boot.update(name=f"run-{number:02d}" if boot["checks"] == "all" else f"cycle-{number - args.runs:02d}",
+        boot.update(name=f"run-{number:02d}" if boot["checks"] == "all" else "load" if boot["checks"] == "load" else f"cycle-{number - args.runs:02d}",
                     path=None, asked=None, received=None, action="none")
     state = {"awaiting": 0, "received": []}
     arrived = threading.Condition()
@@ -362,7 +425,7 @@ def run_nuc(args):
             with arrived:
                 boot["asked"] = boot["asked"] or time.time()
                 arrived.notify_all()
-            plan = f"{boot['checks']} {boot['transition']}\n".encode()
+            plan = f"{boot['checks']} {boot['transition']}{f' {args.load}' * (boot['checks'] == 'load')}\n".encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(plan)))
             self.end_headers()
@@ -434,9 +497,10 @@ def run_nuc(args):
                 print(f"{boot['name']}: AMT {boot['action']} with Force PXE", flush=True)
             cycles.append({"boot": boot["name"], "requested": time.time(), "action": boot["action"]})
             with arrived:
-                if not arrived.wait_for(lambda: state["awaiting"] == 0, timeout=args.boot_timeout):
+                limit = args.boot_timeout + (args.load if boot["checks"] == "load" else 0)
+                if not arrived.wait_for(lambda: state["awaiting"] == 0, timeout=limit):
                     state["awaiting"] = 0
-                    print(f"{boot['name']}: no report within {args.boot_timeout:g} s; stopping.", flush=True)
+                    print(f"{boot['name']}: no report within {limit:g} s; stopping.", flush=True)
                     break
             if boot["action"] != {"stay": boot["action"], "poweroff": "power on", "reboot": "none"}[before]:
                 print(f"{boot['name']}: the {before} before it did not happen; stopping.", flush=True)
@@ -463,7 +527,13 @@ def run_nuc(args):
     if args.runs:
         passed = summarize(sorted(reports.glob("run-*.log")), out, args.phase, args.console)
     if args.cycles:
-        passed = summarize_cycles(boots[args.runs:run], out) and passed
+        passed = summarize_cycles(boots[args.runs:min(run, args.runs + args.cycles + 1)], out) and passed
+    if args.load:
+        if boots[-1]["path"]:
+            passed = summarize_load(boots[-1]["path"], out) and passed
+        else:
+            print("Sustained I/O gate FAIL: no report")
+            passed = False
     for report in state["received"][:args.runs] if args.console else ():
         # The guest checks the bytes; this end checks who it appears to be.
         seen = [e for e in echoes if e["run"] == report["run"] and e["bytes"] == ROUTE_BYTES]
@@ -503,6 +573,7 @@ def main():
     nuc.add_argument("--pxehost", type=Path, required=True)
     nuc.add_argument("--runs", type=int, default=GATE_RUNS)
     nuc.add_argument("--cycles", type=int, default=0, help="boots that end in a power-off or a reboot, in turn")
+    nuc.add_argument("--load", type=int, default=0, metavar="SECONDS", help="one more boot of sustained I/O; the gate needs 1800")
     nuc.add_argument("--boot-timeout", type=float, default=240)
     nuc.add_argument("--settle", type=float, default=5)
     nuc.add_argument("--out", type=Path, required=True)

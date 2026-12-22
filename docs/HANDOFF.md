@@ -1,4 +1,4 @@
-# Kimbap handoff: Phase 2 gate passed on the NUC, Phase 3 started
+# Kimbap handoff: Phase 2 gate passed on the NUC, Phase 3 I/O gate passed once
 
 Written 2026-12-19, updated the same day after KUMO first light, the Phase 2 hardware gate, and the GDB and panic debug lane. Read the [roadmap](../ROADMAP.md) for the architecture and the [README](../README.md) for exact build commands. Phase 3 started on 2026-12-21. This note covers what is true now, what we learned the hard way, and what comes next.
 
@@ -326,12 +326,46 @@ Limits:
 - *The disk is a file in the host's RAM.* The check shows that what KUMO wrote survives its own power-off or reset. It says nothing about a disk across the host's power-off, which needs storage the NUC may write to.
 - *Force PXE has to be set before a reboot,* so the harness does that when the report arrives. Otherwise the firmware goes to the disk.
 
+### Thirty minutes of I/O
+
+One guest has every device at once and works until the time is up (`launch_load` in `host/initramfs/startup`, `kimbap-console -l`). Each round:
+
+1. writes a 64 MiB pattern to the RedoxFS disk and flushes it, while a background program has the host echo 2 MiB over TCP;
+2. reads the pattern back, with another 2 MiB going over the network;
+3. runs `baton check`, and an echo on `virtio-console` and one on COM1.
+
+Eight patterns take turns, so old data cannot pass for new. The host knows their digests from when the image was built. The lease is short enough for several renewals.
+
+**The gate passed on the NUC on 2026-12-21**, under the jailed crosvm:
+
+| What | Result |
+| --- | --- |
+| Rounds | 312 in 1,801 s; every digest and echo correct |
+| Write 64 MiB and flush, with 2 MiB over TCP | 3.10 s median, 3.20 s max |
+| Read it back, with 2 MiB over TCP | 2.55 s median, 2.80 s max |
+| Whole round | 5.85 s median, 6.00 s p95, 6.10 s max; first tenth 5.85 s, last tenth 5.90 s |
+| Lease renewals | 11 |
+| Baton | 312 connections, 82,992 requests, 1,872 refused as intended |
+| Guest clock against the host's | ratio 1.00000 |
+| Host memory free | 30,031 to 30,053 MiB, level |
+| Guest RAM touched | 103.4 to 108.2 MiB (see below) |
+
+That image had patches `0001` to `0011`. **Still to do: repeat it with `0012`**, which so far has only run in QEMU. The guest's RAM should then stay level.
+
+**What the check found: amd64 KUMO never gave back the page tables and the stack of a finished process.** The code that does it was compiled for AArch64 only. A small program cost 36 KiB, so a busy guest would have run out of memory in the end. `build/kumo-patches/0011-x86-free-tables.patch` fixes it. amd64 needs one step more than AArch64: the dying thread still runs on those tables, and the kernel is mapped through them too, so it moves to the kernel's own first. The gate therefore also fails when the guest's RAM (the VMM's `RssShmem`) grows by more than 8 MiB after the first tenth of the rounds.
+
+**The first 30 minutes on the NUC found a second, smaller leak.** That run passed, but the guest's RAM rose in even steps, from 103.4 to 108.2 MiB: 256 KiB every 16 rounds. KUMO's network server never freed the two 4 KiB buffers of a finished TCP connection. `build/kumo-patches/0012-netstack-reuse-sockets.patch` keeps such a socket for the next connection. A limit of 8 MiB alone would have missed this, so look at the shape of the growth as well.
+
+In QEMU, the check fails as it should when the disk changes under the guest, the host's network service dies, the VMM dies, a digest is wrong, or the lease is never renewed. `phase1.py` was fed made-up reports for the rest: too short, a stalled round, a missing round, growing memory, and a run without the jail.
+
+Limits: the disk is in the host's RAM, and the peer is the host itself. The routed network has only its short check.
+
 **Next slices, in order**
 
-1. **The rest of the Phase 3 gate:** 30 minutes of I/O.
-2. **Other uplinks:** the bridged Ethernet profile for lab tests, and Wi-Fi.
+1. **Other uplinks:** the bridged Ethernet profile for lab tests, and Wi-Fi.
+2. **Ping sockets still leak** in KUMO's network server, about 4 KiB each, and so does each new generation of the network card. smoltcp has no call that closes a ping socket for reuse, so this needs buffers that can be freed. smoltcp's `alloc` feature would give that, but Cargo then also wants `defmt`, which KUMO does not vendor.
 
-Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines, `0004` is 1,970, `0005` is 500, `0006` is 1,900, `0007` is 2,000, `0008` is 200, `0009` is 2,360 and `0010` is 1,080.
+Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines, `0004` is 1,970, `0005` is 500, `0006` is 1,900, `0007` is 2,000, `0008` is 200, `0009` is 2,360, `0010` is 1,080, `0011` is 220 and `0012` is 140.
 
 ## Still open from Phase 2
 

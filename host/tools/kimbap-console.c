@@ -1,7 +1,7 @@
 // Drive a serving KUMO guest's console: COM1 through a VMM's stdin and stdout,
 // or virtio-console through a host PTY.
 //
-//   kimbap-console [-e] [-p FILE] [-x STEP LINE OUTPUT]... LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]
+//   kimbap-console [-e] [-l SECONDS PATTERNS] [-p FILE] [-x STEP LINE OUTPUT]... LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]
 //
 // Starts COMMAND with pipes on stdin and stdout, logs in as root, runs a
 // command, leaves the guest idle for HOLD_SECONDS, then runs it again. The
@@ -10,6 +10,14 @@
 //
 // With -x, the guest runs each LINE instead, and must print OUTPUT. With -e as
 // well, the last LINE must end the guest: nothing stops COMMAND for 10 s.
+//
+// With -l, the guest then works for SECONDS, in rounds that use its disk, its
+// network, Baton and both consoles. Each round writes 64 MiB and reads them back,
+// both while a program in the background has the host echo LOAD_KIB over TCP. Each
+// line of the file PATTERNS starts with a seed and the SHA-256 the guest must
+// report for it; rounds take them in turn. The guest must also renew its lease. It
+// needs -p, where FILE may be any file. Guest lines are printed only for a round
+// that failed; the others get one KIMBAP_CONSOLE_LOAD line each.
 //
 // With -p, all of that happens on a PTY, whose path replaces each "@PTY@" in
 // ARG, and COM1 is only read. The guest must then print its /media/DISK/DATA.TXT
@@ -40,6 +48,8 @@
 // Guest and host clocks may differ by this share of the idle time. Replies
 // arrive on 50 ms ticks, which is up to 0.5% of a 20 s hold.
 #define CLOCK_TOLERANCE 0.01
+#define LOAD_KIB "2048"
+#define PATTERNS 16
 
 static const char *const crashes[] = {
     "TOWER: KERNEL PANIC", "x86: fatal exception", "MUREX userland ended",
@@ -63,6 +73,11 @@ static bool pty_unread;  // leave the PTY alone, as an absent user would
 
 static struct { const char *step, *line, *output; } runs[8];
 static int run_count;
+
+static double load;  // seconds of work, or 0
+static struct { char seed[24], digest[65]; } patterns[PATTERNS];
+static int pattern_count, renewals;
+static pid_t child;
 
 static double now(void)
 {
@@ -190,6 +205,15 @@ static bool guest_uptime(double *guest, double *host)
     return false;
 }
 
+static bool clocks_agree(const double *guest, const double *host)
+{
+    double passed = guest[1] - guest[0], real = host[1] - host[0];
+    char text[96];
+    snprintf(text, sizeof(text), "guest %.3f s, host %.3f s, ratio %.5f", passed, real, passed / real);
+    stamp("KIMBAP_CONSOLE_CLOCK", text);
+    return passed > real * (1 - CLOCK_TOLERANCE) && passed < real * (1 + CLOCK_TOLERANCE);
+}
+
 static bool echo_on(struct console *c, const char *token)
 {
     char line[64], output[64];
@@ -236,10 +260,113 @@ static const char *crash_report(void)
     return NULL;
 }
 
+// Start the next round with empty transcripts. A line that has not ended stays.
+static const char *forget(void)
+{
+    struct console *const all[] = { &com1, &pty };
+    const char *crash = crash_report();
+    if (crash)
+        return crash;
+    if (strstr(com1.seen, "request stalled"))
+        return "disk-stalled";
+    if (strstr(com1.seen, "netstack: dhcp lease expired"))
+        return "lease-expired";
+    for (const char *at = com1.seen; (at = strstr(at, "netstack: dhcp renewed")) != NULL && at < com1.seen + com1.printed; at++)
+        renewals++;
+    for (int i = 0; i < 2; i++) {
+        all[i]->used -= all[i]->printed;
+        memmove(all[i]->seen, all[i]->seen + all[i]->printed, all[i]->used + 1);
+        all[i]->printed = 0;
+    }
+    return NULL;
+}
+
+// The number of KiB that `file` gives for `key`, in MiB.
+static double mib(const char *file, const char *key)
+{
+    char line[128];
+    long kib = 0;
+    FILE *status = fopen(file, "r");
+    while (status && fgets(line, sizeof(line), status))
+        if (strncmp(line, key, strlen(key)) == 0)
+            kib = atol(line + strlen(key));
+    if (status)
+        fclose(status);
+    return (double)kib / 1024;
+}
+
+// Run `line` while a program in the background uses the network, and require
+// `output` from the one and success from the other.
+static bool with_network(const char *line, const char *output)
+{
+    return expect("bg: started netprobe", type("bg net netprobe reach host.kimbap 7 " LOAD_KIB), 10) &&
+           expect(output, type(line), 60) &&
+           expect("netprobe: reach PASS", type("wait"), 30) &&
+           expect("wait: background job finished", 0, 10);
+}
+
+static const char *run_round(int number, char *summary, size_t size)
+{
+    char line[64], output[128], status[32];
+    double start = now(), filled, summed;
+    const char *digest = patterns[number % pattern_count].digest;
+
+    snprintf(line, sizeof(line), "media redoxprobe fill %s", patterns[number % pattern_count].seed);
+    snprintf(output, sizeof(output), "REDOXPROBE FILL PASS sha256=%s", digest);
+    if (!with_network(line, output))
+        return "load-fill";
+    filled = now();
+    const char *failed = forget();
+    if (failed)
+        return failed;
+    snprintf(output, sizeof(output), "REDOXPROBE SUM PASS sha256=%s", digest);
+    if (!with_network("media redoxprobe sum", output))
+        return "load-sum";
+    summed = now();
+    if (!expect("baton: check PASS", type("baton check"), 30))
+        return "load-baton";
+    snprintf(line, sizeof(line), "kimbap-round-%d", number);
+    if (!echo_round_trip(line))
+        return "load-echo";
+    snprintf(line, sizeof(line), "kimbap-com1-%d", number);
+    if (!echo_on(&com1, line))
+        return "load-com1";
+    snprintf(status, sizeof(status), "/proc/%d/status", (int)child);
+    // The guest's RAM is the VMM's shared memory: what KUMO has ever touched. It must level off.
+    snprintf(summary, size, "round %d write %.2f s read %.2f s all %.2f s, guest RAM %.1f MiB, host free %.0f MiB",
+             number + 1, filled - start, summed - filled, now() - start, mib(status, "RssShmem:"),
+             mib("/proc/meminfo", "MemAvailable:"));
+    return forget();
+}
+
+static const char *run_load(void)
+{
+    char text[128];
+    double end = now() + load;
+    int rounds = 0;
+    quiet = true;
+    // The last round begins before the end, so the work lasts at least that long.
+    for (; now() < end; rounds++) {
+        const char *failed = run_round(rounds, text, sizeof(text));
+        if (failed) {
+            idle(1);
+            quiet = false;
+            com1.printed = pty.printed = 0;
+            print_lines(&com1);
+            print_lines(&pty);
+            return failed;
+        }
+        stamp("KIMBAP_CONSOLE_LOAD", text);
+    }
+    quiet = false;
+    snprintf(text, sizeof(text), "done: %d rounds in %.3f s, %d lease renewals", rounds, now() - (end - load), renewals);
+    stamp("KIMBAP_CONSOLE_LOAD", text);
+    return renewals ? NULL : "lease-renewed";
+}
+
 static const char *run_checks(const char *password, double hold, const char *text)
 {
     double guest[2], host[2], end;
-    char clock[96];
 
 #define STEP(name, ok) do { if (!(ok)) return name; stamp("KIMBAP_CONSOLE_STEP", name); } while (0)
     STEP("serving", expect_on(&com1, LIVE, 0, 60));
@@ -253,8 +380,18 @@ static const char *run_checks(const char *password, double hold, const char *tex
         idle(10);
         STEP("ended", com1.closed);
     }
-    if (run_count)
+    if (run_count && !load)
         return crash_report();
+    if (load) {
+        STEP("uptime", guest_uptime(&guest[0], &host[0]));
+        const char *failed = run_load();
+        if (failed)
+            return failed;
+        STEP("load", true);
+        STEP("uptime-after-load", guest_uptime(&guest[1], &host[1]));
+        STEP("clock", clocks_agree(guest, host));
+        return crash_report();
+    }
     STEP("echo", echo_round_trip("kimbap-before-idle"));
     STEP("uptime", guest_uptime(&guest[0], &host[0]));
     for (end = now() + hold; now() < end;)
@@ -262,10 +399,7 @@ static const char *run_checks(const char *password, double hold, const char *tex
             return "idle";
     STEP("echo-after-idle", echo_round_trip("kimbap-after-idle"));
     STEP("uptime-after-idle", guest_uptime(&guest[1], &host[1]));
-    double passed = guest[1] - guest[0], real = host[1] - host[0];
-    snprintf(clock, sizeof(clock), "guest %.3f s, host %.3f s, ratio %.5f", passed, real, passed / real);
-    stamp("KIMBAP_CONSOLE_CLOCK", clock);
-    STEP("clock", passed > real * (1 - CLOCK_TOLERANCE) && passed < real * (1 + CLOCK_TOLERANCE));
+    STEP("clock", clocks_agree(guest, host));
     if (terminal == &pty) {
         const char *mounted = "mounted on /media/DISK (fat32)";
         STEP("disk-mounted", expect_on(&com1, mounted, 0, 20));
@@ -306,7 +440,7 @@ static const char *run_checks(const char *password, double hold, const char *tex
     return crash_report();
 }
 
-static void stop_guest(pid_t child, const char *socket)
+static void stop_guest(const char *socket)
 {
     pty_unread = false;  // a VMM blocked on the PTY could not stop
     if (strcmp(socket, "-") != 0) {
@@ -374,6 +508,21 @@ int main(int argc, char **argv)
         argc--;
         argv++;
     }
+    if (argc > 3 && strcmp(argv[1], "-l") == 0) {
+        char line[160];
+        FILE *file = fopen(argv[3], "r");
+        load = atof(argv[2]);
+        while (file && pattern_count < PATTERNS && fgets(line, sizeof(line), file))
+            pattern_count += sscanf(line, "%23s %64s", patterns[pattern_count].seed, patterns[pattern_count].digest) == 2;
+        if (file)
+            fclose(file);
+        if (load <= 0 || pattern_count < 2) {
+            fprintf(stderr, "kimbap-console: -l needs a time and at least two patterns\n");
+            return 2;
+        }
+        argc -= 3;
+        argv += 3;
+    }
     if (argc > 2 && strcmp(argv[1], "-p") == 0) {
         wanted = read_file(argv[2]);
         pty.from_guest = pty.to_guest = open_pty(path, sizeof(path));
@@ -392,8 +541,8 @@ int main(int argc, char **argv)
         argc -= 4;
         argv += 4;
     }
-    if (argc < 6) {
-        fprintf(stderr, "usage: kimbap-console [-e] [-p FILE] [-x STEP LINE OUTPUT]... LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]\n");
+    if (argc < 6 || (load && terminal != &pty)) {
+        fprintf(stderr, "usage: kimbap-console [-e] [-l SECONDS PATTERNS] [-p FILE] [-x STEP LINE OUTPUT]... LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]\n");
         return 2;
     }
     label = argv[1];
@@ -413,7 +562,7 @@ int main(int argc, char **argv)
         argv[i] = with_path(argv[i], path);
 
     fflush(stdout);
-    pid_t child = fork();
+    child = fork();
     if (child < 0) {
         perror("fork");
         return 2;
@@ -438,7 +587,7 @@ int main(int argc, char **argv)
     else
         stamp("KIMBAP_CONSOLE_READY", NULL);
 
-    stop_guest(child, argv[4]);
+    stop_guest(argv[4]);
     // SIGTERM should be enough; a guest that ignores it for 5 s is killed.
     double end = now() + 5;
     while (waitpid(child, &status, WNOHANG) == 0) {

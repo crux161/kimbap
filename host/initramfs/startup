@@ -345,12 +345,50 @@ launch_power() {
     /bin/kimbap-stamp KIMBAP_POWER_READY "$label" "$transition"
 }
 
-# What the machine that collects the report wants from this boot, in two words:
-# the checks to run (all, power or none) and what to do afterwards (poweroff,
-# reboot or stay).
+# Phase 3 sustained I/O, in the same test images: one guest with every device
+# works on its disk, its network, Baton and both consoles for the given time. The
+# lease is short enough for several renewals. The disk lives in RAM.
+launch_load() {
+    seconds=$1
+    label=$2
+    shift 2
+    new_data_disk
+    if [ ! -d /dev/pts ]; then
+        /bin/busybox mkdir /dev/pts
+        /bin/busybox mount -t devpts -o mode=0600 devpts /dev/pts
+    fi
+    /bin/busybox cp /lib/kimbap/CROSVM_VARS.fd /run/console-vars.fd
+    if /bin/kimbap-net -e -l $((seconds / 6 + 10)) -s /run/kimbap-net.state "load-$label" \
+        /bin/kimbap-baton -n /run/kimbap-net.state 3 "load-$label" /bin/kimbap-console \
+        -l "$seconds" /lib/kimbap/console/pattern -p /lib/kimbap/console/text \
+        -x resolver "netpolicy dns 10.77.0.1 53 53 off" "dns server granted" \
+        "load-$label" /lib/kimbap/console/password 0 "/run/load-$label.sock" \
+        /bin/crosvm --no-syslog run --cpus 1 --mem 1088 \
+        --bios /lib/kimbap/CROSVM_CODE.fd --pflash path=/run/console-vars.fd \
+        --block path=/lib/kimbap/console/serve.img,ro=true \
+        --block path=/run/kumo-data.img \
+        --net tap-fd=@TAP@,mac=@MAC@ --vsock cid=3 \
+        --socket "/run/load-$label.sock" \
+        --serial type=stdout,hardware=serial,num=1,stdin=true \
+        --serial type=file,hardware=virtio-console,num=1,path=@PTY@,input=@PTY@ "$@" 2> "/run/load-$label.err"; then
+        /bin/kimbap-stamp KIMBAP_LOAD_READY "$label" "$seconds"
+        return 0
+    fi
+    count=0
+    while IFS= read -r line && [ "$count" -lt 40 ]; do
+        printf 'KIMBAP_CONSOLE_STDERR\t%s\t%s\n' "load-$label" "$line"
+        count=$((count + 1))
+    done < "/run/load-$label.err"
+    return 1
+}
+
+# What the machine that collects the report wants from this boot: the checks to
+# run (all, power, load or none), what to do afterwards (poweroff, reboot or
+# stay), and for load, for how many seconds.
 ask_for_plan() {
     checks=all
     transition=stay
+    seconds=
     case " $cmdline " in
         *" kimbap.upload=http://"*) ;;
         *) return 0 ;;
@@ -358,7 +396,7 @@ ask_for_plan() {
     url=${cmdline#*kimbap.upload=}
     start_uplink &&
         /bin/busybox timeout 10 /bin/busybox wget -q -O /run/kimbap-plan "${url%% *}" 2> /dev/null || return 0
-    read -r checks transition < /run/kimbap-plan || :
+    read -r checks transition seconds < /run/kimbap-plan || :
     /bin/kimbap-stamp KIMBAP_PLAN "$checks" "$transition"
 }
 
@@ -390,6 +428,10 @@ phase1() {
                 launch_route sandboxed || launch_route unsandboxed --disable-sandbox || :
                 ;;
         esac
+    fi
+    if [ "$checks" = load ]; then
+        launch_load "$seconds" sandboxed || :  # half an hour is too long for a second try
+        /bin/busybox rm -f /run/kumo-data.img
     fi
     case "$transition" in
         poweroff|reboot)
