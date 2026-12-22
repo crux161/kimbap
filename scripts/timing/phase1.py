@@ -11,7 +11,8 @@ starts during early kernel setup, so it excludes firmware and the kernel's
 decompression before timekeeping starts; the transcript cannot see those.
 
 With --phase 2 a run must also boot KUMO under the sandboxed crosvm to Sora's
-serving marker within PHASE2_LIMIT_SECONDS of its launch.
+serving marker within PHASE2_LIMIT_SECONDS of its launch. With --console the
+sandboxed Phase 3 console check (host/tools/kimbap-console.c) must pass too.
 """
 
 import argparse
@@ -42,7 +43,7 @@ FIELDS = [
 ]
 
 
-def parse(path, phase=1):
+def parse(path, phase=1, console=False):
     """Reduce one serial transcript or uploaded report to a timing row."""
     marks, failure, kumo_failure, banner = {}, "", "", None
     for raw in path.read_text(errors="replace").splitlines():
@@ -120,6 +121,13 @@ def parse(path, phase=1):
         elif sora is None or sora > PHASE2_LIMIT_SECONDS:
             row["ok"] = False
             row["failure"] = f"kumo launch to Sora {sora} s exceeds {PHASE2_LIMIT_SECONDS} s"
+    if console and row["ok"]:
+        # The first label seen is the sandboxed launch; an unsandboxed retry does not count.
+        ready = marks.get("KIMBAP_CONSOLE_READY")
+        if not ready or ready[1][:1] != ["sandboxed"]:
+            failed = marks.get("KIMBAP_CONSOLE_FAILED")
+            row["ok"] = False
+            row["failure"] = "console: " + (" ".join(failed[1]) if failed else "no KIMBAP_CONSOLE_READY")
     return row
 
 
@@ -129,8 +137,8 @@ def percentile(values, fraction):
     return ordered[max(0, math.ceil(fraction * len(ordered)) - 1)]
 
 
-def summarize(paths, out, phase=1):
-    rows = [parse(path, phase) for path in paths]
+def summarize(paths, out, phase=1, console=False):
+    rows = [parse(path, phase, console) for path in paths]
     if not rows:
         sys.exit("No transcripts to summarize.")
     out.mkdir(parents=True, exist_ok=True)
@@ -155,6 +163,7 @@ def summarize(paths, out, phase=1):
     p95 = stats.get("kvm_ready", {}).get("p95")
     gate = {
         "phase": phase,
+        "console": console,
         "runs": len(rows),
         "passed": passed,
         "required_runs": GATE_RUNS,
@@ -175,6 +184,8 @@ def summarize(paths, out, phase=1):
         print(f"FAILED {run}: {reason}")
     verdict = "PASS" if gate["pass"] else "FAIL"
     reached = "Sora under sandboxed crosvm" if phase == 2 else "sandboxed crosvm"
+    if console:
+        reached += " and passed the console check"
     print(f"Phase {phase} gate {verdict}: {passed}/{len(rows)} runs reached {reached} (need {GATE_RUNS}/{GATE_RUNS}); "
           f"KVM_READY p95 {p95 if p95 is None else f'{p95:.6f}'} s (limit {GATE_P95_SECONDS} s)")
     print(f"Raw timings: {out / 'timings.csv'}  Summary: {out / 'summary.json'}")
@@ -205,7 +216,7 @@ def run_qemu(args):
         print(f"run {index:02d}: exit {result.returncode}", flush=True)
     write_manifest(out, lane="qemu", command=command, runs=args.runs, started=started, finished=time.time(),
                    inputs={name: sha256(args.images / name) for name in ("bzImage", "init.cpio")})
-    return summarize(sorted((out / "runs").glob("run-*.log")), out, args.phase)
+    return summarize(sorted((out / "runs").glob("run-*.log")), out, args.phase, args.console)
 
 
 def amt_session(args):
@@ -306,7 +317,7 @@ def run_nuc(args):
                    started=started, finished=time.time(), cycles=cycles, reports=state["received"])
     if not state["received"]:
         sys.exit("No reports arrived.")
-    return summarize(sorted(reports.glob("run-*.log")), out, args.phase)
+    return summarize(sorted(reports.glob("run-*.log")), out, args.phase, args.console)
 
 
 def main():
@@ -345,11 +356,13 @@ def main():
     for command in (summary, qemu, nuc):
         command.add_argument("--phase", type=int, choices=(1, 2), default=1,
                              help="2 also requires KUMO to reach Sora under sandboxed crosvm")
+        command.add_argument("--console", action="store_true",
+                             help="also require the Phase 3 console check (images built with KUMO_CONSOLE)")
 
     args = parser.parse_args()
     if args.command == "summarize":
         paths = [p for path in args.paths for p in (sorted(path.glob("*.log")) if path.is_dir() else [path])]
-        passed = summarize(paths, args.out, args.phase)
+        passed = summarize(paths, args.out, args.phase, args.console)
     elif args.command == "qemu":
         passed = run_qemu(args)
     elif args.command == "amt-check":

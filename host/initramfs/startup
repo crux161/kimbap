@@ -95,6 +95,30 @@ launch_kumo() {
     return 1
 }
 
+# Phase 3 console check, in test images only: a KUMO that keeps serving, with
+# COM1 input. kimbap-console logs in, runs commands around an idle period and
+# stops crosvm. The input pipe is crosvm's own stdin, so the jailed serial
+# device needs no further file access.
+launch_console() {
+    label=$1
+    shift
+    /bin/busybox cp /lib/kimbap/CROSVM_VARS.fd /run/console-vars.fd
+    if /bin/kimbap-console "$label" /lib/kimbap/console/password 20 "/run/console-$label.sock" \
+        /bin/crosvm --no-syslog run --cpus 1 --mem 1088 \
+        --bios /lib/kimbap/CROSVM_CODE.fd --pflash path=/run/console-vars.fd \
+        --block path=/lib/kimbap/console/serve.img,ro=true \
+        --socket "/run/console-$label.sock" \
+        --serial type=stdout,hardware=serial,num=1,stdin=true "$@" 2> "/run/console-$label.err"; then
+        return 0
+    fi
+    count=0
+    while IFS= read -r line && [ "$count" -lt 40 ]; do
+        printf 'KIMBAP_CONSOLE_STDERR\t%s\t%s\n' "$label" "$line"
+        count=$((count + 1))
+    done < "/run/console-$label.err"
+    return 1
+}
+
 phase1() {
     /bin/kimbap-stamp KIMBAP_INIT_READY
     if [ -c /dev/kvm ]; then
@@ -106,6 +130,9 @@ phase1() {
     launch_crosvm sandboxed || launch_crosvm unsandboxed --disable-sandbox || :
     if [ -f /lib/kimbap/kumo-esp.img ]; then
         launch_kumo sandboxed || launch_kumo unsandboxed --disable-sandbox || :
+    fi
+    if [ -f /lib/kimbap/console/serve.img ]; then
+        launch_console sandboxed || launch_console unsandboxed --disable-sandbox || :
     fi
 }
 

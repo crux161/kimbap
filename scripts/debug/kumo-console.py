@@ -2,8 +2,8 @@
 """Phase 3 console lane: amd64 KUMO stays up and answers on COM1.
 
   build  Make a throwaway root password under --out (never printed), build KUMO's amd64
-         image with it through KUMO_SHADOW, keep that staged ESP under --out, and rebuild
-         the normal image so the test account never reaches kumo-esp or the appliance.
+         image with it through KUMO_SHADOW, keep that staged ESP and a serving disk (serve.img,
+         for KUMO_CONSOLE host images) under --out, and rebuild the normal image so the test account never reaches kumo-esp or the appliance.
   test   Boot two disks under QEMU at once. `serve` carries `options = kumo.serve`: it must
          reach the login prompt, take a login and run commands, hold idle for --hold
          seconds, then still answer. `halt` has no option: it must still print the Phase 2
@@ -72,6 +72,15 @@ def build_image(**extra):
         sys.exit("KUMO image build failed:\n" + result.stderr[-3000:])
 
 
+def make_disk(staged, options, tree, disk):
+    shutil.copytree(staged, tree)
+    if options:
+        with (tree / "EFI/KUMO/nijigumo.conf").open("a") as conf:
+            conf.write(f"options = {options}\n")
+    subprocess.run([sys.executable, str(ROOT / "build/kumo-esp.py"), str(tree), str(disk)],
+                   check=True, stdout=subprocess.DEVNULL)
+
+
 def build(args):
     args.out.mkdir(parents=True, exist_ok=True)
     keep = Path(tempfile.mkdtemp(prefix="image-", dir=args.out))
@@ -83,6 +92,9 @@ def build(args):
     try:
         build_image(KUMO_SHADOW=str(shadow))
         shutil.copytree(STAGED, keep / "esp")
+        # The disk a host test image carries (KUMO_CONSOLE in build/phase0.sh).
+        with tempfile.TemporaryDirectory() as temp:
+            make_disk(keep / "esp", "kumo.serve", Path(temp) / "esp", keep / "serve.img")
     finally:
         build_image()
     (args.out / "current").write_text(keep.name + "\n")
@@ -92,12 +104,7 @@ def build(args):
 class Guest:
     def __init__(self, name, staged, options, out, work):
         tree, disk, varstore = work / "esp", work / "esp.img", work / "vars.fd"
-        shutil.copytree(staged, tree)
-        if options:
-            with (tree / "EFI/KUMO/nijigumo.conf").open("a") as conf:
-                conf.write(f"options = {options}\n")
-        subprocess.run([sys.executable, str(ROOT / "build/kumo-esp.py"), str(tree), str(disk)],
-                       check=True, stdout=subprocess.DEVNULL)
+        make_disk(staged, options, tree, disk)
         code, template = next((pair for pair in FIRMWARE if pair[0].is_file()), (None, None))
         if not code:
             sys.exit("No OVMF firmware found; install QEMU's or run this lane in the builder.")

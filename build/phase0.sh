@@ -202,7 +202,7 @@ fi
 grep -qx 'CONFIG_FEATURE_WGET_LONG_OPTIONS=y' "$busybox/.config" ||
     fail "BusyBox must support wget --post-file for discovery uploads"
 build_busybox -j"$jobs" busybox
-for tool in kvm-probe/kvm-probe tools/kimbap-stamp tools/kimbap-init; do
+for tool in kvm-probe/kvm-probe tools/kimbap-stamp tools/kimbap-init tools/kimbap-console; do
     x86_64-linux-gnu-gcc -static -s -O2 -Wall -Wextra -Werror -ffile-prefix-map="$root=/src/kimbap" \
         -o "$work/${tool#*/}" "$root/host/$tool.c"
 done
@@ -268,6 +268,7 @@ file /bin/busybox $busybox/busybox 0755 0 0
 file /bin/kimbap-discover $root/host/initramfs/discover 0755 0 0
 file /bin/kimbap-kvm-probe $work/kvm-probe 0755 0 0
 file /bin/kimbap-stamp $work/kimbap-stamp 0755 0 0
+file /bin/kimbap-console $work/kimbap-console 0755 0 0
 file /bin/crosvm $work/crosvm 0755 0 0
 dir /var 0755 0 0
 dir /var/empty 0755 0 0
@@ -281,6 +282,15 @@ if [ -n "${KUMO_ESP:-}" ]; then
     (cd "$firmware" && sha256sum -c --quiet SHA256SUMS) || fail "Guest firmware in $firmware fails its SHA256SUMS"
     install -m 0644 "$KUMO_ESP" "$stage/lib/kimbap/kumo-esp.img"
     install -m 0644 "$firmware/CROSVM_CODE.fd" "$firmware/CROSVM_VARS.fd" "$stage/lib/kimbap/"
+fi
+# Phase 3 console check, for test images only: a serving KUMO built with a
+# throwaway root password, and that password (scripts/debug/kumo-console.py).
+if [ -n "${KUMO_CONSOLE:-}" ]; then
+    [ -n "${KUMO_ESP:-}" ] || fail "KUMO_CONSOLE also needs KUMO_ESP"
+    [ -f "$KUMO_CONSOLE/serve.img" ] && [ -f "$KUMO_CONSOLE/password" ] ||
+        fail "KUMO_CONSOLE $KUMO_CONSOLE has no serve.img and password; run kumo-console.py build"
+    install -D -m 0644 "$KUMO_CONSOLE/serve.img" "$stage/lib/kimbap/console/serve.img"
+    install -m 0600 "$KUMO_CONSOLE/password" "$stage/lib/kimbap/console/password"
 fi
 python3 - "$stage" >> "$stage/initramfs.list" <<'PY'
 import sys

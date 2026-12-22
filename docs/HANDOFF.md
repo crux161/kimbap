@@ -116,7 +116,11 @@ The roadmap's GDB and panic exit-gate item is met under QEMU. A crosvm equivalen
 | Interrupt hook | a stub | the local-APIC tick runs the shared `signal_irq` |
 | After the POST | `hlt` forever | the boot floor serves the console and sleeps when idle |
 
-`make kumo-console` passes under QEMU (TCG): login, a command, 20 s idle, another command. Guest time stayed within 0.3% of host time over 25 s in three guests, about the resolution of that measurement. **This has not run under crosvm or on the NUC**, and the AMT SOL input path is untested.
+`make kumo-console` passes under QEMU (TCG): login, a command, 20 s idle, another command. Guest time stayed within 0.3% of host time over 25 s in three guests, about the resolution of that measurement.
+
+**It also passes under jailed crosvm on the NUC**, in 3 of 3 AMT cold boots on 2026-12-21. Each boot ran the usual Phase 1 and Phase 2 launches first. The serving guest then reached a root shell about 10 s after its launch and answered `echo` and `uptime` before and after 20 s idle. Its clock matched `CLOCK_BOOTTIME` within 0.01% over 21.7 s, and crosvm stopped cleanly through its socket (status 0). Three boots show that it repeats. They are not a 10-run gate, so `phase1.py` still printed `gate FAIL: 3/3`. The roadmap's 30-minute run has not been tried.
+
+The console input is crosvm's own stdin (`--serial ...,stdin=true`), a pipe held by `host/tools/kimbap-console.c`. The serial device inherits it, so the jail needs no extra file access. KUMO polls the UART instead of taking its interrupt, which works because crosvm's 16550 moves queued input into the FIFO on every register read. The AMT SOL input path is still untested.
 
 **Known limits**
 
@@ -127,10 +131,9 @@ The roadmap's GDB and panic exit-gate item is met under QEMU. A crosvm equivalen
 
 **Next slices, in order**
 
-1. **crosvm and the NUC.** Give the KUMO launch in `host/initramfs/startup` a serving mode: `kumo.serve` on the ESP and COM1 input on the crosvm `--serial` device. Then repeat the console lane there.
-2. **PCI and `virtio-blk` on QEMU.** `kumo-virtio` has the queue and block logic, but its only transport is MMIO. It needs PCI enumeration, the modern VirtIO capabilities, BAR grants to userspace, and real interrupts. Start with the interrupts: on x86, `configure_spi_interrupt` and its mask and unmask calls return `true` and do nothing, so a driver would bind a line and never hear from it. MSI-X through the local APIC avoids I/O APIC routing.
-3. **Data disk.** `drv-virtio-blk` in the x86 initrd, a writable second disk with `VIRTIO_BLK_F_FLUSH`, then the 64 MiB pattern check, on QEMU first and crosvm second.
-4. **`virtio-console`, then TAP networking, then vsock and Baton,** one driver at a time as the roadmap says.
+1. **PCI and `virtio-blk` on QEMU.** `kumo-virtio` has the queue and block logic, but its only transport is MMIO. It needs PCI enumeration, the modern VirtIO capabilities, BAR grants to userspace, and real interrupts. Start with the interrupts: on x86, `configure_spi_interrupt` and its mask and unmask calls return `true` and do nothing, so a driver would bind a line and never hear from it. MSI-X through the local APIC avoids I/O APIC routing.
+2. **Data disk.** `drv-virtio-blk` in the x86 initrd, a writable second disk with `VIRTIO_BLK_F_FLUSH`, then the 64 MiB pattern check, on QEMU first and crosvm second.
+3. **`virtio-console`, then TAP networking, then vsock and Baton,** one driver at a time as the roadmap says.
 
 Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is already 560 lines.
 
