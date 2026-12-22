@@ -1,0 +1,77 @@
+#!/bin/busybox sh
+# Bring up the host's Ethernet uplink with an address from its DHCP server.
+#
+#   kimbap-uplink [INTERFACE]
+#
+# Without INTERFACE it loads drivers for the PCI network controllers present and
+# takes the first wired interface. On success /run/kimbap-uplink holds one line,
+# "INTERFACE ADDRESS ROUTER RESOLVER" ("-" for what the lease did not name), and
+# udhcpc stays behind to renew the lease. udhcpc also calls this script, with
+# the lease in its environment.
+set -eu
+bb=/bin/busybox
+state=/run/kimbap-uplink
+
+case "${1:-}" in
+    deconfig)
+        "$bb" ifconfig "$interface" 0.0.0.0
+        "$bb" rm -f "$state"
+        exit 0
+        ;;
+    bound|renew)
+        router=${router:-}
+        router=${router%% *}
+        dns=${dns:-}
+        dns=${dns%% *}
+        line="$interface $ip ${router:--} ${dns:--}"
+        # A renewal that changes nothing must not disturb open connections.
+        if [ "$1" = renew ] && [ "$("$bb" cat "$state" 2> /dev/null)" = "$line" ]; then
+            exit 0
+        fi
+        "$bb" ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}"
+        while "$bb" route del default dev "$interface" 2> /dev/null; do :; done
+        [ -z "$router" ] || "$bb" route add default gw "$router" dev "$interface"
+        printf '%s\n' "$line" > "$state.new"
+        "$bb" mv "$state.new" "$state"
+        exit 0
+        ;;
+    leasefail|nak) exit 0 ;;
+esac
+
+uplink=${1:-}
+if [ -z "$uplink" ]; then
+    for device in /sys/bus/pci/devices/*; do
+        read -r class < "$device/class" || continue
+        case "$class" in
+            0x0200*) ;;
+            *) continue ;;
+        esac
+        read -r alias < "$device/modalias" || continue
+        "$bb" timeout 5 "$bb" modprobe "$alias" > /dev/null 2>&1 || :
+    done
+    tries=0
+    while [ -z "$uplink" ] && [ "$tries" -lt 20 ]; do
+        for nic in /sys/class/net/*; do
+            # Real hardware, and not Wi-Fi.
+            if [ -e "$nic/device" ] && [ ! -e "$nic/phy80211" ]; then
+                uplink=${nic##*/}
+                break
+            fi
+        done
+        [ -n "$uplink" ] || "$bb" sleep 0.25
+        tries=$((tries + 1))
+    done
+fi
+[ -n "$uplink" ] || { echo "no Ethernet interface"; exit 1; }
+
+"$bb" ifconfig "$uplink" up
+tries=0
+until [ "$("$bb" cat "/sys/class/net/$uplink/carrier" 2> /dev/null)" = 1 ]; do
+    [ "$tries" -lt 40 ] || { echo "$uplink has no carrier"; exit 1; }
+    "$bb" sleep 0.25
+    tries=$((tries + 1))
+done
+# -n gives up without a lease; with one, udhcpc goes to the background.
+"$bb" udhcpc -i "$uplink" -s "$0" -p /run/kimbap-udhcpc.pid -t 8 -T 1 -n > /run/kimbap-udhcpc.log 2>&1 ||
+    { echo "$uplink got no lease"; exit 1; }
+"$bb" cat "$state"

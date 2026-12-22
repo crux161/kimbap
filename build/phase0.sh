@@ -192,8 +192,8 @@ build_busybox allnoconfig
     --enable REBOOT --enable KILL --enable CAT --enable LS --enable DMESG --enable MODPROBE --enable LSMOD \
     --enable INSMOD --enable RMMOD --enable FEATURE_MODUTILS_ALIAS --enable FEATURE_MODUTILS_SYMBOLS \
     --enable CP --enable MKDIR --enable RM --enable TRUNCATE --enable GREP --enable READLINK --enable FEATURE_READLINK_FOLLOW \
-    --enable SLEEP --enable STTY --enable SYNC --enable TIMEOUT --enable UMOUNT --enable UNAME \
-    --enable IFCONFIG --enable LONG_OPTS --enable WGET --enable FEATURE_WGET_LONG_OPTIONS \
+    --enable SLEEP --enable FEATURE_FANCY_SLEEP --enable FLOAT_DURATION --enable MV --enable STTY --enable SYNC --enable TIMEOUT --enable UMOUNT --enable UNAME \
+    --enable IFCONFIG --enable ROUTE --enable UDHCPC --enable LONG_OPTS --enable WGET --enable FEATURE_WGET_LONG_OPTIONS \
     --set-str DEFAULT_MODULES_DIR /lib/modules --set-str DEFAULT_DEPMOD_FILE modules.dep
 if ! yes '' | build_busybox oldconfig > "$work/busybox-config.log" 2>&1; then
     cat "$work/busybox-config.log" >&2
@@ -266,6 +266,7 @@ dir /etc/kimbap 0755 0 0
 file /etc/kimbap/startup $root/host/initramfs/startup 0755 0 0
 file /bin/busybox $busybox/busybox 0755 0 0
 file /bin/kimbap-discover $root/host/initramfs/discover 0755 0 0
+file /bin/kimbap-uplink $root/host/initramfs/uplink 0755 0 0
 file /bin/kimbap-kvm-probe $work/kvm-probe 0755 0 0
 file /bin/kimbap-stamp $work/kimbap-stamp 0755 0 0
 file /bin/kimbap-console $work/kimbap-console 0755 0 0

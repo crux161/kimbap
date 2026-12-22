@@ -215,6 +215,47 @@ launch_net() {
     return 1
 }
 
+# Phase 3 routed network check, in the same test images. The guest goes out
+# through the host's Ethernet: to an echo server on the machine that collects
+# the report, one port above the receiver's, and to a public web server, found
+# through the uplink's own resolver.
+launch_route() {
+    label=$1
+    shift
+    peer=${cmdline#*kimbap.upload=http://}
+    peer=${peer%%/*}
+    if [ ! -f /run/kimbap-uplink ]; then
+        if ! /bin/kimbap-uplink > /run/uplink.out 2>&1; then
+            /bin/kimbap-stamp KIMBAP_ROUTE_FAILED "$label" "$(/bin/busybox cat /run/uplink.out)"
+            return 1
+        fi
+        /bin/kimbap-stamp KIMBAP_UPLINK "$label" "$(/bin/busybox cat /run/kimbap-uplink)"
+    fi
+    read -r uplink _ _ resolver < /run/kimbap-uplink
+    /bin/busybox cp /lib/kimbap/CROSVM_VARS.fd /run/console-vars.fd
+    if /bin/kimbap-net -n "peer.kimbap=${peer%:*}" -u "$uplink" -r "$resolver" "route-$label" /bin/kimbap-console \
+        -x resolver "netpolicy dns 10.77.0.1 53 53 off" "dns server granted" \
+        -x peer "net netprobe reach peer.kimbap $((${peer#*:} + 1)) 4096" "netprobe: reach PASS" \
+        -x web "net netprobe web example.com" "netprobe: web PASS" \
+        "route-$label" /lib/kimbap/console/password 0 "/run/route-$label.sock" \
+        /bin/crosvm --no-syslog run --cpus 1 --mem 1088 \
+        --bios /lib/kimbap/CROSVM_CODE.fd --pflash path=/run/console-vars.fd \
+        --block path=/lib/kimbap/console/serve.img,ro=true \
+        --net tap-fd=@TAP@,mac=@MAC@ \
+        --socket "/run/route-$label.sock" \
+        --serial type=stdout,hardware=serial,num=1,stdin=true "$@" 2> "/run/route-$label.err"; then
+        /bin/kimbap-stamp KIMBAP_ROUTE_READY "$label"
+        return 0
+    fi
+    /bin/kimbap-stamp KIMBAP_ROUTE_FAILED "$label" "guest check"
+    count=0
+    while IFS= read -r line && [ "$count" -lt 40 ]; do
+        printf 'KIMBAP_CONSOLE_STDERR\t%s\t%s\n' "route-$label" "$line"
+        count=$((count + 1))
+    done < "/run/route-$label.err"
+    return 1
+}
+
 phase1() {
     /bin/kimbap-stamp KIMBAP_INIT_READY
     if [ -c /dev/kvm ]; then
@@ -234,6 +275,11 @@ phase1() {
         launch_vcon sandboxed || launch_vcon unsandboxed --disable-sandbox || :
         /bin/busybox rm -f /run/kumo-text.img
         launch_net sandboxed || launch_net unsandboxed --disable-sandbox || :
+        case " $cmdline " in
+            *" kimbap.upload=http://"*)
+                launch_route sandboxed || launch_route unsandboxed --disable-sandbox || :
+                ;;
+        esac
     fi
 }
 

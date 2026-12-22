@@ -1,6 +1,6 @@
 // Give a command's guest a private network: a bridge, a TAP and the services on it.
 //
-//   kimbap-net [-e] LABEL COMMAND [ARG...]
+//   kimbap-net [-e] [-n NAME=ADDRESS] [-u UPLINK -r RESOLVER] LABEL COMMAND [ARG...]
 //
 // Makes the bridge kimbap0 at 10.77.0.1/24 with one TAP port, then runs COMMAND
 // with each "@TAP@" in ARG replaced by the TAP's file descriptor and "@MAC@" by
@@ -8,10 +8,20 @@
 // the guest: DHCP (always 10.77.0.2, to that MAC only) and DNS (host.kimbap
 // only). The interfaces go away with the TAP when COMMAND ends.
 //
-// The network ends at the bridge. Nothing here forwards to an uplink, so the
-// lease names no router, and DNS refuses names it does not own.
+// Without -u the network ends at the bridge: nothing is forwarded, the lease
+// names no router, and DNS refuses names it does not own.
 //
-// With -e, for tests, there is also a TCP echo server on port 7, and success
+// With -u the guest also reaches what the host reaches through the interface
+// UPLINK, which must already be up and have an address. The host then forwards
+// connections the guest opens, behind its own address (kimbap-nat.h has the
+// rules). Nothing on the uplink can open a connection to the guest, and the
+// guest gets only DHCP, DNS and ping from the host itself. The lease names the
+// host as router, and DNS passes other names on to RESOLVER over UDP. Names
+// under .kimbap stay here. IPv4 only.
+//
+// -n answers one more local name, such as peer.kimbap=192.0.2.1.
+//
+// With -e, for tests and without -u, there is also a TCP echo server on port 7, and success
 // needs the guest to take a lease, look host.kimbap up and finish an echo within
 // 15 s of its first DHCP request.
 //
@@ -36,10 +46,13 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "kimbap-nat.h"
 
 #define BRIDGE "kimbap0"
 #define TAP "kimbap-tap0"
@@ -53,10 +66,18 @@
 #define ECHO_PORT 7
 #define READY_SECONDS 15.0
 #define NOBODY 65534
+#define DNS_MAX 1472     // the largest datagram the guest's MTU takes whole
+#define LOOKUPS 16       // passed on at once; the oldest gives way
+#define LOOKUP_SECONDS 10.0
 
 static const uint8_t host_mac[6] = { 0x52, 0x54, 0x00, 0x4b, 0x4d, 0x01 };
 static const uint8_t guest_mac[6] = { 0x52, 0x54, 0x00, 0x4b, 0x4d, 0x02 };
 static const char *label;
+static const char *uplink;   // NULL for a network that ends at the bridge
+static uint32_t resolver;    // where the uplink's DNS server is
+static struct in_addr extra;  // what -n names, and its name in DNS form
+static uint8_t extra_name[256];
+static bool made;            // this process owns the bridge and the rules
 
 static double now(void)
 {
@@ -77,9 +98,15 @@ static void stamp(const char *marker, const char *format, ...)
     fflush(stdout);
 }
 
+static void remove_network(void);
+
 __attribute__((noreturn)) static void die(const char *what)
 {
     stamp("KIMBAP_NET_FAILED", "%s: %s", what, strerror(errno));
+    if (made) {
+        made = false;
+        remove_network();
+    }
     exit(1);
 }
 
@@ -147,6 +174,7 @@ static int make_network(void)
     struct { struct rtattr kind; char name[8]; } info = { { RTA_LENGTH(7), IFLA_INFO_KIND }, "bridge" };
     attribute(&r, IFLA_LINKINFO, &info, sizeof(info));
     configure(route, &r, "bridge");
+    made = true;
     int bridge = (int)if_nametoindex(BRIDGE);
 
     uint32_t address = htonl(HOST_IP);
@@ -171,14 +199,62 @@ static int make_network(void)
     return tap;
 }
 
+// Let packets that arrive on an interface be forwarded.
+static bool forward(const char *interface, bool on)
+{
+    char path[64 + IFNAMSIZ];
+    snprintf(path, sizeof(path), "/proc/sys/net/ipv4/conf/%s/forwarding", interface);
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    bool done = fd >= 0 && write(fd, on ? "1" : "0", 1) == 1;
+    if (fd >= 0)
+        close(fd);
+    return done;
+}
+
+// The uplink's address, or 0.
+static uint32_t address_of(const char *interface)
+{
+    struct ifreq device = { 0 };
+    int any = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    strcpy(device.ifr_name, interface);
+    bool found = any >= 0 && !ioctl(any, SIOCGIFADDR, &device);
+    close(any);
+    return found ? ntohl(((struct sockaddr_in *)(void *)&device.ifr_addr)->sin_addr.s_addr) : 0;
+}
+
+// Join the bridge to the uplink. The rules come first, so nothing is ever forwarded without them.
+static void route_network(void)
+{
+    uint32_t address = address_of(uplink);
+    if (!address) {
+        errno = EADDRNOTAVAIL;
+        die(uplink);
+    }
+    if ((address ^ HOST_IP) >> (32 - PREFIX) == 0) {
+        errno = EADDRINUSE;
+        die("the uplink is in the guest's subnet");
+    }
+    if (!add_nat(BRIDGE, uplink, GUEST_IP))
+        die("nat");
+    if (!forward(BRIDGE, true) || !forward(uplink, true))
+        die("forwarding");
+}
+
 static void remove_network(void)
 {
+    if (uplink) {
+        forward(uplink, false);
+        forward(BRIDGE, false);
+    }
     int route = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     struct request r = { .header = { .nlmsg_len = NLMSG_HDRLEN, .nlmsg_type = RTM_DELLINK } };
     struct ifinfomsg link = { .ifi_index = (int)if_nametoindex(BRIDGE) };
     put(&r, &link, sizeof(link));
     configure(route, &r, "remove bridge");
     close(route);
+    // Last, so that no packet is ever forwarded without the rules.
+    if (uplink && !remove_nat() && errno != ENOENT)
+        die("remove nat");
 }
 
 // Whether an interface is up and has carrier.
@@ -195,14 +271,18 @@ static bool carrier(const char *name)
 
 // --- services, without privileges ---
 
-static double first_request, leased, looked_up, echoed;
+static double first_request, leased, looked_up, echoed, resolved;
 static size_t echo_bytes;
 
-// Three separate facts: there is no uplink yet, whether a VMM is on the bridge,
-// and whether its guest has been heard to take its address.
+// Separate facts: which uplink is configured and whether it has carrier, whether its resolver has
+// ever answered, whether a VMM is on the bridge, and whether its guest has taken its address.
 static void state(void)
 {
-    stamp("KIMBAP_NET_STATE", "uplink none, carrier %s, guest %s", carrier(BRIDGE) ? "on" : "off",
+    char outside[IFNAMSIZ + 40] = "none";
+    if (uplink)
+        snprintf(outside, sizeof(outside), "%s carrier %s resolver %s", uplink, carrier(uplink) ? "on" : "off",
+                 resolved ? "answered" : "silent");
+    stamp("KIMBAP_NET_STATE", "uplink %s, carrier %s, guest %s", outside, carrier(BRIDGE) ? "on" : "off",
           leased ? "leased" : "silent");
 }
 
@@ -292,6 +372,8 @@ static void serve_dhcp(int fd)
         at = add_option(out, at, 51, LEASE_SECONDS);
         at = add_option(out, at, 1, ~0u << (32 - PREFIX));
         at = add_option(out, at, 6, HOST_IP);
+        if (uplink)
+            at = add_option(out, at, 3, HOST_IP);
     }
     out[at] = 255;
     struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(68),
@@ -299,6 +381,77 @@ static void serve_dhcp(int fd)
     if (sendto(fd, out, sizeof(out), 0, (struct sockaddr *)&to, sizeof(to)) == sizeof(out) && answer == ACK &&
         !leased) {
         event(&leased, "lease 10.77.0.2/24");
+        state();
+    }
+}
+
+// A guest's question on its way to the uplink's resolver.
+struct lookup {
+    int fd;  // its own socket, so its own source port
+    double asked;
+    struct sockaddr_in from;
+    uint8_t guest_id[2], id[2];
+    size_t question;  // where the question ends, counted from the start of the message
+    uint8_t message[512];
+};
+
+static struct lookup lookups[LOOKUPS];
+
+static void end_lookup(struct lookup *l)
+{
+    close(l->fd);
+    l->fd = -1;
+}
+
+// Pass a question on under an identifier and port of our own.
+static bool pass_on(const uint8_t *message, size_t size, size_t question, const struct sockaddr_in *from)
+{
+    struct lookup *l = &lookups[0];
+    for (size_t i = 1; i < LOOKUPS && l->fd >= 0; i++)
+        if (lookups[i].fd < 0 || lookups[i].asked < l->asked)
+            l = &lookups[i];
+    if (l->fd >= 0)
+        end_lookup(l);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(53), .sin_addr.s_addr = htonl(resolver) };
+    l->fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (l->fd < 0)
+        return false;
+    memcpy(l->message, message, size);
+    memcpy(l->guest_id, message, 2);
+    l->asked = now();
+    l->from = *from;
+    l->question = question;
+    if (getrandom(l->id, 2, 0) != 2 || connect(l->fd, (struct sockaddr *)&to, sizeof(to))) {
+        end_lookup(l);
+        return false;
+    }
+    memcpy(l->message, l->id, 2);
+    if (send(l->fd, l->message, size, 0) != (ssize_t)size) {
+        end_lookup(l);
+        return false;
+    }
+    return true;
+}
+
+// Give the guest the resolver's answer, if that is what arrived: right identifier, same question.
+static void pass_back(int dns, struct lookup *l)
+{
+    uint8_t reply[DNS_MAX + 1];
+    ssize_t n = recv(l->fd, reply, sizeof(reply), 0);
+    if (n < 0) {
+        // Nothing yet, or the resolver's host refused: the guest asks again by itself.
+        if (errno != EAGAIN)
+            end_lookup(l);
+        return;
+    }
+    if ((size_t)n < l->question || n > DNS_MAX || memcmp(reply, l->id, 2) || !(reply[2] & 0x80) ||
+        memcmp(reply + 4, l->message + 4, 2) || memcmp(reply + 12, l->message + 12, l->question - 12))
+        return;
+    memcpy(reply, l->guest_id, 2);
+    sendto(dns, reply, (size_t)n, 0, (struct sockaddr *)&l->from, sizeof(l->from));
+    end_lookup(l);
+    if (!resolved) {
+        event(&resolved, "resolver answered");
         state();
     }
 }
@@ -312,27 +465,38 @@ static void serve_dns(int fd)
     // One question, and not a reply to one.
     if (n < 12 || message[2] & 0x80 || message[4] || message[5] != 1)
         return;
-    size_t at = 12;
-    while (at < (size_t)n && message[at] && message[at] < 64)
+    size_t at = 12, last = 12;
+    while (at < (size_t)n && message[at] && message[at] < 64) {
+        last = at;
         at += 1u + message[at];
-    size_t end = at + 5;
+    }
+    size_t end = at + 5, name = at + 1 - 12;
     if (end > (size_t)n || message[at])
         return;
-    bool ours = at + 1 - 12 == sizeof(NAME) && !strcasecmp((char *)message + 12, NAME);
-    bool address = ours && !memcmp(message + at + 1, "\0\1\0\1", 4);
-    // Response, authoritative for our name; 5 is REFUSED.
-    message[2] = (uint8_t)(0x80 | (ours ? 4 : 0) | (message[2] & 0x79));
-    message[3] = ours ? 0 : 5;
+    bool host = name == sizeof(NAME) && !strcasecmp((char *)message + 12, NAME);
+    bool other = extra.s_addr && name == strlen((char *)extra_name) + 1 &&
+                 !strcasecmp((char *)message + 12, (char *)extra_name);
+    bool local = at - last == 7 && !strcasecmp((char *)message + last, "\6kimbap");
+    int code = host || other ? 0 : 5;  // 5 is REFUSED
+    if (uplink && !host && !other && !local) {
+        if (pass_on(message, (size_t)n, end, &from))
+            return;
+        code = 2;  // SERVFAIL
+    }
+    bool address = !code && !memcmp(message + at + 1, "\0\1\0\1", 4);
+    // Response, authoritative for our names.
+    message[2] = (uint8_t)(0x80 | (code ? 0 : 4) | (message[2] & 0x79));
+    message[3] = (uint8_t)code;
     memset(message + 6, 0, 6);
     if (address) {
-        uint32_t host = htonl(HOST_IP);
+        uint32_t ours = host ? htonl(HOST_IP) : extra.s_addr;
         message[7] = 1;
         // A pointer to the question's name, type A, class IN, 60 s, 4 bytes.
         memcpy(message + end, "\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4", 12);
-        memcpy(message + end + 12, &host, 4);
+        memcpy(message + end + 12, &ours, 4);
         end += 16;
     }
-    if (sendto(fd, message, end, 0, (struct sockaddr *)&from, size) == (ssize_t)end && address)
+    if (sendto(fd, message, end, 0, (struct sockaddr *)&from, size) == (ssize_t)end && address && host)
         event(&looked_up, "looked up host.kimbap");
 }
 
@@ -381,8 +545,11 @@ static bool serve(int parent, bool test, int dhcp, int dns, int listener)
     static struct echo echoes[4];
     for (size_t i = 0; i < 4; i++)
         echoes[i].fd = -1;
+    for (size_t i = 0; i < LOOKUPS; i++)
+        lookups[i].fd = -1;
+    bool outside = uplink && carrier(uplink);
     for (;;) {
-        struct pollfd fds[8] = { { .fd = parent }, { .fd = dhcp, .events = POLLIN },
+        struct pollfd fds[8 + LOOKUPS] = { { .fd = parent }, { .fd = dhcp, .events = POLLIN },
                                  { .fd = dns, .events = POLLIN }, { .fd = -1, .events = POLLIN } };
         for (size_t i = 0; i < 4; i++) {
             fds[4 + i].fd = echoes[i].fd;
@@ -390,14 +557,32 @@ static bool serve(int parent, bool test, int dhcp, int dns, int listener)
             if (echoes[i].fd < 0)
                 fds[3].fd = listener;  // room for one more
         }
-        if (poll(fds, 8, -1) < 0 && errno != EINTR)
-            die("poll");
+        for (size_t i = 0; i < LOOKUPS; i++) {
+            fds[8 + i].fd = lookups[i].fd;
+            fds[8 + i].events = POLLIN;
+        }
+        // With an uplink, look once a second for a pulled cable and for lookups nobody answered.
+        if (poll(fds, 8 + LOOKUPS, uplink ? 1000 : -1) < 0) {
+            if (errno != EINTR)
+                die("poll");
+            continue;
+        }
         if (fds[0].revents)
             break;
         if (fds[1].revents)
             serve_dhcp(dhcp);
+        for (size_t i = 0; i < LOOKUPS; i++) {
+            if (fds[8 + i].revents)
+                pass_back(dns, &lookups[i]);
+            if (lookups[i].fd >= 0 && now() - lookups[i].asked > LOOKUP_SECONDS)
+                end_lookup(&lookups[i]);
+        }
         if (fds[2].revents)
             serve_dns(dns);
+        if (uplink && carrier(uplink) != outside) {
+            outside = !outside;
+            state();
+        }
         for (size_t i = 0; i < 4; i++)
             if (fds[4 + i].revents && !serve_echo(&echoes[i])) {
                 close(echoes[i].fd);
@@ -437,15 +622,45 @@ static char *replaced(char *argument, const char *from, const char *to)
     return argument;
 }
 
+// Take "peer.kimbap=192.0.2.1" for -n.
+static bool name_host(char *text)
+{
+    char *equals = strchr(text, '=');
+    size_t at = 0;
+    if (!equals || equals - text > 250 || inet_pton(AF_INET, equals + 1, &extra) != 1)
+        return false;
+    *equals = 0;
+    for (char *part = strtok(text, "."); part; part = strtok(NULL, ".")) {
+        size_t size = strlen(part);
+        if (size > 63)
+            return false;
+        extra_name[at] = (uint8_t)size;
+        memcpy(extra_name + at + 1, part, size);
+        at += 1 + size;
+    }
+    return at > 0;
+}
+
 int main(int argc, char **argv)
 {
-    bool test = argc > 1 && !strcmp(argv[1], "-e");
-    argc -= test;
-    argv += test;
-    if (argc < 3) {
-        fprintf(stderr, "usage: kimbap-net [-e] LABEL COMMAND [ARG...]\n");
+    bool test = false, valid = true;
+    struct in_addr server = { 0 };
+    for (int option; (option = getopt(argc, argv, "+en:u:r:")) != -1;)
+        if (option == 'e')
+            test = true;
+        else if (option == 'n')
+            valid &= name_host(optarg);
+        else if (option == 'u')
+            uplink = optarg;
+        else
+            valid &= option == 'r' && inet_pton(AF_INET, optarg, &server) == 1;
+    resolver = ntohl(server.s_addr);
+    if (!valid || argc - optind < 2 || !uplink != !resolver || (uplink && (test || strlen(uplink) >= IFNAMSIZ))) {
+        fprintf(stderr, "usage: kimbap-net [-e] [-n NAME=ADDRESS] [-u UPLINK -r RESOLVER] LABEL COMMAND [ARG...]\n");
         return 2;
     }
+    argc -= optind - 1;
+    argv += optind - 1;
     label = argv[1];
 
     char descriptor[16];
@@ -455,8 +670,11 @@ int main(int argc, char **argv)
     int listener = test ? listen_on(SOCK_STREAM, ECHO_PORT) : -1;
     if (pipe2(ends, O_CLOEXEC))
         die("pipe");
+    if (uplink)
+        route_network();
     pid_t services = fork();
     if (services == 0) {
+        made = false;
         close(ends[1]);
         close(tap);
         drop_privileges();
@@ -471,6 +689,7 @@ int main(int argc, char **argv)
     if (child < 0)
         die("fork");
     if (child == 0) {
+        made = false;
         for (int i = 2; i < argc; i++)
             argv[i] = replaced(replaced(argv[i], "@TAP@", descriptor), "@MAC@", GUEST_MAC);
         execvp(argv[2], argv + 2);
@@ -482,6 +701,7 @@ int main(int argc, char **argv)
     waitpid(child, &status, 0);
     close(ends[1]);
     waitpid(services, &served, 0);
+    made = false;
     remove_network();
     if (!WIFEXITED(served) || WEXITSTATUS(served))
         return 1;

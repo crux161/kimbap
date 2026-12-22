@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The other end of the guest network checks: a DNS server for one name and a TCP echo server.
 
-Prints one line with the ports it got, then one line per finished echo. It serves until its
+Prints one line with the ports it got, then one line per finished echo: bytes,
+SHA-256 and who asked. It serves until its
 standard input closes, so it cannot outlive the script that started it.
 """
 import argparse
@@ -33,19 +34,20 @@ class Echo(socketserver.BaseRequestHandler):
             digest.update(data)
             count += len(data)
             self.request.sendall(data)
-        print(f"echo {count} {digest.hexdigest()}", flush=True)
+        print(f"echo {count} {digest.hexdigest()} {self.client_address[0]}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--bind", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=0, help="the echo server's port (default: any free one)")
     parser.add_argument("--name", default="host.kimbap")
     parser.add_argument("--address", default="10.0.2.2", help="what --name resolves to")
     args = parser.parse_args()
     dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     dns.bind((args.bind, 0))
     socketserver.ThreadingTCPServer.daemon_threads = True
-    echo = socketserver.ThreadingTCPServer((args.bind, 0), Echo)
+    echo = socketserver.ThreadingTCPServer((args.bind, args.port), Echo)
 
     def serve_dns():
         while True:

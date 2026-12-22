@@ -12,8 +12,11 @@ decompression before timekeeping starts; the transcript cannot see those.
 
 With --phase 2 a run must also boot KUMO under the sandboxed crosvm to Sora's
 serving marker within PHASE2_LIMIT_SECONDS of its launch. With --console the
-sandboxed Phase 3 console, data disk, virtio-console and network checks
-(host/tools/kimbap-console.c and kimbap-net.c) must pass too.
+sandboxed Phase 3 console, data disk, virtio-console, network and routed
+network checks (host/tools/kimbap-console.c and kimbap-net.c) must pass too. The
+routed check needs an echo server on this machine, which the nuc lane runs one
+port above the receiver. The run counts only if that server saw the transfer
+come from the NUC's address.
 """
 
 import argparse
@@ -35,6 +38,7 @@ from pathlib import Path
 GATE_RUNS = 10
 GATE_P95_SECONDS = 0.750
 PHASE2_LIMIT_SECONDS = 30.0
+ROUTE_BYTES = 4 << 20  # what launch_route in host/initramfs/startup sends
 NIJIGUMO_BANNER = "NIJIGUMO Boot Loader"
 FIELDS = [
     "run", "source", "init_ready", "kvm_ready", "init_to_kvm_ready", "crosvm_launch",
@@ -141,6 +145,10 @@ def parse(path, phase=1, console=False):
             failed = marks.get("KIMBAP_NET_FAILED") or marks.get("KIMBAP_CONSOLE_FAILED")
             row["ok"] = False
             row["failure"] = "network: " + (" ".join(failed[1]) if failed else "no KIMBAP_NET_READY")
+        elif marks.get("KIMBAP_ROUTE_READY", (0, []))[1][:1] != ["sandboxed"]:
+            failed = marks.get("KIMBAP_ROUTE_FAILED")
+            row["ok"] = False
+            row["failure"] = "routed network: " + (" ".join(failed[1]) if failed else "no KIMBAP_ROUTE_READY")
     return row
 
 
@@ -198,7 +206,7 @@ def summarize(paths, out, phase=1, console=False):
     verdict = "PASS" if gate["pass"] else "FAIL"
     reached = "Sora under sandboxed crosvm" if phase == 2 else "sandboxed crosvm"
     if console:
-        reached += " and passed the console, data disk, virtio-console and network checks"
+        reached += " and passed the console, data disk, virtio-console, network and routed network checks"
     print(f"Phase {phase} gate {verdict}: {passed}/{len(rows)} runs reached {reached} (need {GATE_RUNS}/{GATE_RUNS}); "
           f"KVM_READY p95 {p95 if p95 is None else f'{p95:.6f}'} s (limit {GATE_P95_SECONDS} s)")
     print(f"Raw timings: {out / 'timings.csv'}  Summary: {out / 'summary.json'}")
@@ -295,6 +303,21 @@ def run_nuc(args):
 
     server = http.server.HTTPServer((host, int(port)), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    # What the guest's routed network must reach. It closes with this process.
+    echoes, peer = [], None
+    if args.console:
+        peer = subprocess.Popen([sys.executable, str(Path(__file__).resolve().parents[1] / "debug/kumo-peer.py"),
+                                 "--bind", host, "--port", str(int(port) + 1)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        if not peer.stdout.readline().startswith("ports "):
+            sys.exit(f"The echo server could not listen on {host}:{int(port) + 1}.")
+
+        def collect():
+            for line in peer.stdout:
+                _, size, digest, client = line.split()
+                echoes.append({"run": state["awaiting"], "bytes": int(size), "sha256": digest, "client": client})
+                print(f"run {state['awaiting']:02d}: {size} bytes echoed to {client}", flush=True)
+        threading.Thread(target=collect, daemon=True).start()
     environment = dict(os.environ, PXEHOST_TFTP_ROOT=str(tftp), PXEHOST_BOOTFILE=bootfile)
     started = time.time()
     cycles = []
@@ -325,12 +348,22 @@ def run_nuc(args):
         except subprocess.TimeoutExpired:
             pxe.kill()
         server.shutdown()
+        if peer:
+            peer.stdin.close()
+            peer.wait(timeout=10)
     print("PXE server stopped; the NUC stays at its console shell.", flush=True)
     write_manifest(out, lane="nuc-amt", image=str(args.image), image_sha256=sha256(args.image), runs=args.runs,
-                   started=started, finished=time.time(), cycles=cycles, reports=state["received"])
+                   started=started, finished=time.time(), cycles=cycles, reports=state["received"], echoes=echoes)
     if not state["received"]:
         sys.exit("No reports arrived.")
-    return summarize(sorted(reports.glob("run-*.log")), out, args.phase, args.console)
+    passed = summarize(sorted(reports.glob("run-*.log")), out, args.phase, args.console)
+    for report in state["received"] if args.console else ():
+        # The guest checks the bytes; this end checks who it appears to be.
+        seen = [e for e in echoes if e["run"] == report["run"] and e["bytes"] == ROUTE_BYTES]
+        if not seen or any(e["client"] != report["client"] for e in seen):
+            print(f"FAILED run-{report['run']:02d}: no {ROUTE_BYTES}-byte echo from {report['client']}: {seen}")
+            passed = False
+    return passed
 
 
 def main():
@@ -370,7 +403,7 @@ def main():
         command.add_argument("--phase", type=int, choices=(1, 2), default=1,
                              help="2 also requires KUMO to reach Sora under sandboxed crosvm")
         command.add_argument("--console", action="store_true",
-                             help="also require the Phase 3 console, data disk, virtio-console and network checks (images built with KUMO_CONSOLE)")
+                             help="also require the Phase 3 console, data disk, virtio-console, network and routed network checks (images built with KUMO_CONSOLE)")
 
     args = parser.parse_args()
     if args.command == "summarize":

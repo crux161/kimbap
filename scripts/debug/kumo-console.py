@@ -413,7 +413,7 @@ def net_checks(guest, password, hold):
     timing = re.search(rb"reach host\.kimbap 10\.0\.2\.2 looked up in (\d+) ms, 1024 KiB echoed by (\d+) ms", output)
     yield (f"name looked up and 1 MiB echoed exactly by {timing[2].decode()} ms" if timing else "lookup and echo",
            passed and bool(timing))
-    yield "peer saw the same bytes", peer.stdout.readline().split() == [
+    yield "peer saw the same bytes", peer.stdout.readline().split()[:3] == [
         "echo", str(1 << 20), hashlib.sha256(bytes(((i & 255) * 13 + (i >> 8 & 255)) & 255
                                                     for i in range(1 << 16)) * 16).hexdigest()]
     failed, output = reach(guest, f"absent.kimbap {echo}", "FAIL")

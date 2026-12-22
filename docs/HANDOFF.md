@@ -58,6 +58,8 @@ Each of these cost a NUC boot to find. Keep the fixes.
 10. **crosvm's MSI-X rules.** crosvm ignores a write to the MSI-X message control register unless it is exactly 16 bits wide at offset 2. It connects a vector only when the table entry goes from masked to unmasked while the function is enabled and unmasked. QEMU accepts any width and order, so a driver can pass there and get no interrupts under crosvm. The signs are `invalid write to MSI-X Capability Structure` in crosvm's stderr and `drv-virtio-blk: request stalled 3 s` on COM1. `kumo-pcie` has a test that models these rules.
 11. **KUMO's console level.** Build KUMO with `KUMO_CONSOLE_LOGLEVEL=7`, as `cargo xtask x86-niji-smoke` does. At the default level the kernel checks and Sora's serving marker never reach COM1. The guest still boots, but `KIMBAP_KUMO_READY` never fires and every run times out.
 
+12. **Frames from a real network card carry a mark.** The card verifies checksums, Linux remembers that, and the TAP passes it to the guest as `VIRTIO_NET_HDR_F_DATA_VALID` in the virtio header, even though the guest negotiated no offload. KUMO's driver refused every header that was not zero. The first NUC run of the routed network therefore failed: the Mac answered KUMO's connection, and KUMO dropped the answers. The private network never sets the mark, and neither did the simulated ones. `net-lab.py -- COMMAND` now has an uplink that does, and it fails the same way without the fix in `0008`.
+
 ## KUMO first light (Phase 2)
 
 On one AMT cold boot of the NUC, jailed crosvm booted KUMO, with one carried patch (see below), from its ESP under crosvm's OVMF and printed `x86_64 MUREX userland online: Sora serving; HALTING.` Startup then stopped crosvm through its control socket, status 0.
@@ -220,15 +222,50 @@ The arm64 image shares `netstack`, so KUMO's `scripts/netstack-smoke.py` was run
 
 It passes under jailed crosvm on the NUC in 3 of 3 AMT cold boots on 2026-12-21. KUMO opened the link, and its first DHCP request followed within 31 ms. Measured from that request, the lease took at most 4 ms, the lookup was done by 1.21 s, and 4 MiB had been echoed back exactly by 4.73 to 4.88 s. That is inside the roadmap's 15 s. Why the lookup takes 1.2 s has not been looked into; it takes about as long over a TAP in a container. As before, three boots are not a 10-run gate, so `phase1.py` prints `gate FAIL: 3/3`.
 
-Limits: no route to the outside, one device, one queue pair, no offload, and no IPv6 on the host side. Nothing changes the MTU at run time.
+Limits: one device, one queue pair, no offload, and no IPv6 on the host side. Nothing changes the MTU at run time.
+
+### The routed network
+
+With `-u UPLINK -r RESOLVER`, `kimbap-net` also lets the guest out through the host's uplink. This is the roadmap's NAT profile, and the private network above is still what you get without it.
+
+| Piece | What it does |
+| --- | --- |
+| `host/initramfs/uplink` (`/bin/kimbap-uplink`) | loads the driver for the PCI Ethernet controller, waits for carrier, and runs BusyBox's DHCP client, which stays to renew. The result is one line in `/run/kimbap-uplink` |
+| `host/tools/kimbap-nat.h` | the packet rules, sent to nftables as one transaction. There is no `nft` binary in the image. The header shows the rules as `nft` would print them |
+| `kimbap-net -u` | adds the rules, then turns forwarding on for those two interfaces only. The lease names the host as router |
+| DNS in `kimbap-net` | passes other names on to the uplink's resolver, each from its own port with a new identifier. Names under `.kimbap` never leave the host. `-n peer.kimbap=ADDRESS` adds a local one |
+
+What may cross:
+
+- The guest can open connections to anything the host can reach. **That includes the LAN the host is on.** Whether an appliance should allow that is still to be decided.
+- Nothing on the uplink can open a connection to the guest.
+- From the host itself the guest gets DHCP, DNS and ping, and nothing else.
+- Only 10.77.0.2 gets out, always behind the host's address. Packets that belong to no connection are dropped, so they cannot leak the guest's own address.
+
+`KIMBAP_NET_STATE` reports the uplink, its carrier, whether its resolver has ever answered, the guest's carrier and its lease as separate facts. It is printed again when the uplink's carrier changes.
+
+The kernel recipe gained `CONFIG_NETFILTER`, connection tracking, NAT, nftables, `CONFIG_PACKET` (for the DHCP client) and `CONFIG_VETH` (for tests).
+
+`scripts/debug/net-lab.py` checks all of this in a container, in about 12 s. It fails, as it should, with masquerading removed, with the forward chain open, with the input chain open, and with the DNS identifier unchecked. The same lab runs the appliance's own scripts with KUMO under QEMU, behind an uplink that marks frames as a real card does (pitfall 12). The appliance's kernel was also booted under QEMU with an emulated `e1000e`, to check the driver search and that this kernel accepts the rules.
+
+**It passes under jailed crosvm on the NUC**, in 3 of 3 AMT cold boots on 2026-12-21. The wired port had a lease about 4 s after the check before it ended. In each boot KUMO then had 4 MiB echoed back exactly by the Mac on the LAN, within 5.1 to 5.4 s of starting the probe, and fetched `http://example.com/` in about 0.34 s through the LAN's own resolver. The Mac saw the NUC's address each time, never the guest's. These are three boots, not a 10-run gate, so `phase1.py` prints `gate FAIL` here too.
+
+The first attempt, earlier the same day, failed: see pitfall 12. The rules about who may connect to whom were tested in the lab only. On the NUC, nobody tried to reach the guest from the LAN.
+
+Limits:
+
+- *DNS is UDP only.* A reply too long for UDP reaches the guest marked as truncated, and there is no TCP service to retry on.
+- *An uplink that changes address* needs `kimbap-net` restarted if its resolver changes. The masquerading itself follows the interface.
+- *A killed `kimbap-net` leaves its bridge and rules behind.* The rules stay in force, so nothing opens up, but the next start fails until the bridge is deleted.
+- *The first wired PCI interface wins.* USB Ethernet and a choice between two ports are not handled.
 
 **Next slices, in order**
 
-1. **Routed networking** (the roadmap's NAT profile): `CONFIG_NF_TABLES`, `CONFIG_NF_CONNTRACK`, `CONFIG_NFT_MASQ`, forwarding, a router and a real resolver in the lease, and an uplink. This changes the kernel recipe. The bridged Ethernet profile and Wi-Fi come after it.
-2. **vsock and Baton,** one driver at a time as the roadmap says.
-3. **The rest of the Phase 3 gate:** 30 minutes of I/O, and 10 poweroff and 10 reboot cycles, which first need `system_off` and `system_reset` on x86.
+1. **vsock and Baton,** one driver at a time as the roadmap says.
+2. **The rest of the Phase 3 gate:** 30 minutes of I/O, and 10 poweroff and 10 reboot cycles, which first need `system_off` and `system_reset` on x86.
+3. **Other uplinks:** the bridged Ethernet profile for lab tests, and Wi-Fi.
 
-Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines, `0004` is 1,970, `0005` is 500, `0006` is 1,900 and `0007` is 2,000.
+Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines, `0004` is 1,970, `0005` is 500, `0006` is 1,900, `0007` is 2,000 and `0008` is 200.
 
 ## Still open from Phase 2
 
