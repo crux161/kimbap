@@ -103,6 +103,7 @@ The roadmap's GDB and panic exit-gate item is met under QEMU. A crosvm equivalen
 
 - The x86 lane had rotted. J975 (`5dbce79b`) added a process-koid query to every native program's startup, so the hello self-check sees 5 syscalls. `kernel/src/lib.rs` still demanded 4, and halted before Sora on every x86 boot.
 - A clean clone cannot build. Five vendored crates (`base64ct`, `cpufeatures`, `crypto-common`, `ruzstd`, `typenum`) list `Cargo.lock` in `.cargo-checksum.json`, but the files were never committed. The patch adds copies that match the recorded checksums. The workspace root `Cargo.lock` is not tracked either.
+- The arm64 image needs more than that. From a clean clone, `scripts/relibc-headers.sh` stops on the missing `toolchain/cbindgen/Cargo.lock`, whose hash it checks, and then on the `vendor/relibc` submodule and its two nested ones. The amd64 image needs none of these.
 - `cargo xtask x86-niji-smoke` still fails after the fix, because it expects `NIJIGUMO BOOTINFO Check     ABIv3` while the kernel prints `ABIv5` (since J971). The QEMU boot itself reaches Sora.
 
 ## Phase 3 so far: amd64 KUMO stays up
@@ -129,13 +130,31 @@ The console input is crosvm's own stdin (`--serial ...,stdin=true`), a pipe held
 - *The login shell is `kumoza`,* KUMO's recovery shell, because the x86 initrd has no `/bin/brush`. Accounts are locked unless the image is built with a shadow file (`cargo xtask passwd`, or `KUMO_SHADOW`).
 - *KUMO's own x86 checks are still red for older reasons.* `x86-smoke` expects `ABIv3`, and 21 kernel unit tests fail with `arch_x86_64`. Both are the same without `0003`.
 
+### PCI and `virtio-blk`, on QEMU only so far
+
+`build/kumo-patches/0004-x86-pci-virtio-blk.patch` lets amd64 KUMO find a disk on PCI and mount it at `/media/DISK`.
+
+| Piece | What it does |
+| --- | --- |
+| `hal/kumo-hal-x86_64/src/msi.rs` | MSI-X messages to the local APIC, vectors `0x32` to `0x3e`. The vector is the kernel's IRQ number. A message that arrives behind the mask is latched, then raised by a self-IPI at unmask |
+| `niji-loader` `acpi/mcfg.rs`, `kumo-pcie` `function.rs` | where configuration space is, and a function's BARs, capabilities and MSI-X |
+| `kumo-virtio` `pci.rs` | the modern VirtIO structures behind the register interface the MMIO transport already used, so queue and block code are shared |
+| `userland/sora/src/virtio_pci.rs` | scans bus 0, takes the first writable disk, programs MSI-X, and starts `drv-virtio-blk` with a Resource for the VirtIO register pages and one vector |
+
+The driver never gets configuration space or the MSI-X table. It does get bus mastering, and there is no IOMMU between it and guest memory. Read-only disks are skipped, which is how the boot ESP is left alone.
+
+`make kumo-console` now also boots a guest with a FAT32 data disk and one with that disk read-only. The first reads a 64 KiB random file back exactly, with MSI-X messages counted in QEMU's trace and no request waiting for the driver's 3 s watchdog. With interrupt delivery deliberately broken the lane fails. With every interrupt rerouted through the self-IPI it passes. Normal runs should not reach the self-IPI, because the driver has one request in flight at a time.
+
+The arm64 MMIO path shares the changed driver, and KUMO's `scripts/redoxfs-smoke.py --persist` passes all five of its boots with `0004` applied.
+
+Limits: one disk, bus 0 only, one queue, and one vector. A device without MSI-X is skipped, and there is no INTx fallback. Writing from the guest is untested.
+
 **Next slices, in order**
 
-1. **PCI and `virtio-blk` on QEMU.** `kumo-virtio` has the queue and block logic, but its only transport is MMIO. It needs PCI enumeration, the modern VirtIO capabilities, BAR grants to userspace, and real interrupts. Start with the interrupts: on x86, `configure_spi_interrupt` and its mask and unmask calls return `true` and do nothing, so a driver would bind a line and never hear from it. MSI-X through the local APIC avoids I/O APIC routing.
-2. **Data disk.** `drv-virtio-blk` in the x86 initrd, a writable second disk with `VIRTIO_BLK_F_FLUSH`, then the 64 MiB pattern check, on QEMU first and crosvm second.
-3. **`virtio-console`, then TAP networking, then vsock and Baton,** one driver at a time as the roadmap says.
+1. **Data disk.** Reading works (above). Still to do: attach a writable second disk under crosvm, then the 64 MiB pattern with a matching SHA-256 after flush and restart, on QEMU first and crosvm second. The amd64 initrd has no tool that writes such a pattern, so add one. Check first that KUMO finds an MCFG table under crosvm: its source publishes one, but nobody has booted `0004` there.
+2. **`virtio-console`, then TAP networking, then vsock and Baton,** one driver at a time as the roadmap says.
 
-Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is already 560 lines.
+Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines and `0004` is 1,900.
 
 ## Still open from Phase 2
 

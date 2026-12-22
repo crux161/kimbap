@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-"""Phase 3 console lane: amd64 KUMO stays up and answers on COM1.
+"""Phase 3 guest lane: amd64 KUMO stays up, answers on COM1 and reads a virtio disk.
 
   build  Make a throwaway root password under --out (never printed), build KUMO's amd64
          image with it through KUMO_SHADOW, keep that staged ESP and a serving disk (serve.img,
          for KUMO_CONSOLE host images) under --out, and rebuild the normal image so the test account never reaches kumo-esp or the appliance.
-  test   Boot two disks under QEMU at once. `serve` carries `options = kumo.serve`: it must
+  test   Boot four guests under QEMU at once. `serve` carries `options = kumo.serve`: it must
          reach the login prompt, take a login and run commands, hold idle for --hold
          seconds, then still answer. `halt` has no option: it must still print the Phase 2
-         marker, so the Phase 2 gate keeps its meaning.
+         marker, so the Phase 2 gate keeps its meaning. `disk` adds a FAT32 data disk: KUMO
+         must find it on PCI, mount it and read back a random file exactly, with the
+         completions arriving as MSI-X messages. `rodisk` makes that disk read-only: KUMO
+         must refuse it.
 
-Needs build/kumo-patches/0001 to 0003 applied to vendor/kumo. Exit status 0 means every
-check passed. Transcripts land in --out/{serve,halt}.log.
+Needs build/kumo-patches/0001 to 0004 applied to vendor/kumo, and mtools. Exit status 0 means
+every check passed. Transcripts land in --out/{serve,halt,disk,rodisk}.log.
 """
 import argparse
 import os
 import pty
+import re
 import secrets
 import shutil
 import socket
@@ -33,6 +37,10 @@ LIVE_MARKER = b"x86_64 MUREX userland online: Sora serving; console live."
 # TOWER lines are the kernel's crash reports; vec=0x3 is its own breakpoint self-test.
 CRASHES = (b"TOWER: KERNEL PANIC", b"x86: fatal exception", b"MUREX userland ended")
 PROMPT = "\u27c1".encode()
+DATA_BYTES = 64 << 20
+DATA_FILE = "/media/DISK/DATA.TXT"
+# QEMU's trace of a message with vector 0x32, the first of kumo_abi::sys::x86_msi.
+MSI_TRACE = re.compile(r"apic_deliver_irq .*\bvector 50\b")
 FIRMWARE = (
     (Path("/usr/share/OVMF/OVMF_CODE_4M.fd"), Path("/usr/share/OVMF/OVMF_VARS_4M.fd")),
     (Path("/opt/homebrew/share/qemu/edk2-x86_64-code.fd"), Path("/opt/homebrew/share/qemu/edk2-i386-vars.fd")),
@@ -101,8 +109,19 @@ def build(args):
     print(f"build  test image in {keep}; normal image rebuilt in {STAGED}")
 
 
+def make_data_disk(path):
+    """A FAT32 volume with no partition table, holding 64 KiB of random uppercase hex lines."""
+    text = "".join(secrets.token_hex(31).upper() + "\n" for _ in range(1024))
+    with path.open("wb") as disk:
+        disk.truncate(DATA_BYTES)
+    subprocess.run(["mformat", "-i", str(path), "-F", "-T", str(DATA_BYTES // 512), "-h", "64", "-s", "32", "::"],
+                   check=True)
+    subprocess.run(["mcopy", "-i", str(path), "-", "::" + Path(DATA_FILE).name], input=text.encode(), check=True)
+    return text
+
+
 class Guest:
-    def __init__(self, name, staged, options, out, work):
+    def __init__(self, name, staged, options, out, work, data=None):
         tree, disk, varstore = work / "esp", work / "esp.img", work / "vars.fd"
         make_disk(staged, options, tree, disk)
         code, template = next((pair for pair in FIRMWARE if pair[0].is_file()), (None, None))
@@ -110,6 +129,12 @@ class Guest:
             sys.exit("No OVMF firmware found; install QEMU's or run this lane in the builder.")
         shutil.copyfile(template, varstore)
         self.log, self.data = out / f"{name}.log", b""
+        self.trace, extra = work / "trace.log", []
+        if data:
+            self.text = make_data_disk(work / "data.img")
+            extra = ["-drive", f"if=none,id=data,format=raw,file={work / 'data.img'},{data}",
+                     "-device", "virtio-blk-pci,drive=data,disable-legacy=on",
+                     "-trace", "apic_deliver_irq", "-D", str(self.trace)]
         ours, theirs = socket.socketpair()
         self.sock = ours
         self.sock.settimeout(0.1)
@@ -120,7 +145,7 @@ class Guest:
             "-drive", f"if=pflash,format=raw,unit=1,file={varstore}",
             "-drive", f"if=none,id=esp,format=raw,readonly=on,file={disk}",
             "-device", "virtio-blk-pci,drive=esp,disable-legacy=on,bootindex=1",
-            "-chardev", f"socket,id=com1,fd={theirs.fileno()}", "-serial", "chardev:com1",
+            "-chardev", f"socket,id=com1,fd={theirs.fileno()}", "-serial", "chardev:com1", *extra,
         ], pass_fds=(theirs.fileno(),))
         theirs.close()
 
@@ -158,7 +183,7 @@ class Guest:
         self.log.write_bytes(self.data)
 
 
-def serve_checks(guest, password, hold):
+def login(guest, password):
     yield "serve loop reached", guest.wait(LIVE_MARKER, 120)
     yield "login prompt", guest.wait(b"login: ", 30)
     start = guest.send("root")
@@ -167,6 +192,15 @@ def serve_checks(guest, password, hold):
     # x86 KUMO ships no /bin/brush, so a login lands in the kumoza shell; this closes its prompt.
     yield "shell after login", guest.wait(PROMPT, 20, start)
     yield "password not echoed", password.encode() not in guest.data
+
+
+def alive(guest):
+    yield "no crash report", not any(mark in guest.data for mark in CRASHES)
+    yield "QEMU still running", guest.qemu.poll() is None
+
+
+def serve_checks(guest, password, hold):
+    yield from login(guest, password)
     for label in ("echo round trip", f"echo after {hold} s idle"):
         token = "kimbap-" + secrets.token_hex(4)
         start = guest.send(f"echo {token}")
@@ -174,8 +208,33 @@ def serve_checks(guest, password, hold):
         yield label, guest.wait(token.encode(), 10, start, count=2)
         if label == "echo round trip":
             guest.quiet(hold)
-    yield "no crash report", not any(mark in guest.data for mark in CRASHES)
-    yield "QEMU still running", guest.qemu.poll() is None
+    yield from alive(guest)
+
+
+def disk_checks(guest, password, hold):
+    yield from login(guest, password)
+    yield "disk mounted", guest.wait(b"mounted on /media/DISK (fat32)", 20)
+    guest.quiet(1)
+    start = guest.send(f"cat {DATA_FILE}")
+    lines = guest.text.splitlines()
+    yield "last line of the file read", guest.wait(lines[-1].encode(), 30, start)
+    # KUMO's own log lines share COM1 and can land inside a line. They start in lowercase, which
+    # the file never uses, so cut each one out whole.
+    output = re.sub(r"[a-z][^\r\n]*\r\n", "", guest.data[start:].decode(errors="replace"))
+    seen = re.findall(r"^([0-9A-F]{62})\r?$", output, re.M)
+    yield f"file read back exactly ({len(seen)} of {len(lines)} lines)", seen == lines
+    yield "no request waited for the driver's watchdog", b"request stalled" not in guest.data
+    messages = len(MSI_TRACE.findall(guest.trace.read_text(errors="replace")))
+    yield f"MSI-X messages delivered ({messages})", messages > 0
+    yield from alive(guest)
+
+
+def rodisk_checks(guest, password, hold):
+    yield from login(guest, password)
+    # The boot disk is refused for the same reason, and first.
+    yield "both read-only disks refused", guest.data.count(b"skipped: read-only disk") == 2
+    yield "nothing offered", b"/dev/disk5s1" not in guest.data
+    yield from alive(guest)
 
 
 def halt_checks(guest, password, hold):
@@ -183,9 +242,9 @@ def halt_checks(guest, password, hold):
     yield "no serve loop without the option", LIVE_MARKER not in guest.data
 
 
-def lane(name, staged, options, checks, password, args):
+def lane(name, staged, options, checks, password, args, data=None):
     with tempfile.TemporaryDirectory() as temp:
-        guest = Guest(name, staged, options, args.out, Path(temp))
+        guest = Guest(name, staged, options, args.out, Path(temp), data)
         lines = []
         try:
             for label, ok in checks(guest, password, args.hold):
@@ -206,7 +265,9 @@ def test(args):
     password = (keep / "password").read_text()
     with ThreadPoolExecutor() as pool:
         runs = [pool.submit(lane, "serve", keep / "esp", "kumo.serve", serve_checks, password, args),
-                pool.submit(lane, "halt", keep / "esp", None, halt_checks, password, args)]
+                pool.submit(lane, "halt", keep / "esp", None, halt_checks, password, args),
+                pool.submit(lane, "disk", keep / "esp", "kumo.serve", disk_checks, password, args, "readonly=off"),
+                pool.submit(lane, "rodisk", keep / "esp", "kumo.serve", rodisk_checks, password, args, "readonly=on")]
         ok = all([run.result() for run in runs])
     print("console PASS" if ok else "console FAIL")
     return 0 if ok else 1
