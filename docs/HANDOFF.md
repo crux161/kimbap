@@ -1,6 +1,6 @@
-# Kimbap handoff: Phase 2 gate passed on the NUC
+# Kimbap handoff: Phase 2 gate passed on the NUC, Phase 3 started
 
-Written 2026-12-19, updated the same day after KUMO first light, the Phase 2 hardware gate, and the GDB and panic debug lane. Read the [roadmap](../ROADMAP.md) for the architecture and the [README](../README.md) for exact build commands. This note covers what is true now, what we learned the hard way, and what remains of Phase 2.
+Written 2026-12-19, updated the same day after KUMO first light, the Phase 2 hardware gate, and the GDB and panic debug lane. Read the [roadmap](../ROADMAP.md) for the architecture and the [README](../README.md) for exact build commands. Phase 3 started on 2026-12-21. This note covers what is true now, what we learned the hard way, and what comes next.
 
 ## Where things stand
 
@@ -105,12 +105,41 @@ The roadmap's GDB and panic exit-gate item is met under QEMU. A crosvm equivalen
 - A clean clone cannot build. Five vendored crates (`base64ct`, `cpufeatures`, `crypto-common`, `ruzstd`, `typenum`) list `Cargo.lock` in `.cargo-checksum.json`, but the files were never committed. The patch adds copies that match the recorded checksums. The workspace root `Cargo.lock` is not tracked either.
 - `cargo xtask x86-niji-smoke` still fails after the fix, because it expects `NIJIGUMO BOOTINFO Check     ABIv3` while the kernel prints `ABIv5` (since J971). The QEMU boot itself reaches Sora.
 
-## Next: finishing Phase 2
+## Phase 3 so far: amd64 KUMO stays up
+
+`build/kumo-patches/0003-x86-serve-loop.patch` does KUMO's own planned steps U3c and U4 (PLAN/026). With `options = kumo.serve` in `nijigumo.conf`, the x86 kernel no longer halts after Sora's marker. It prints `x86_64 MUREX userland online: Sora serving; console live.` and serves a login on COM1. Without the word nothing changes, so the Phase 2 marker and gate still hold.
+
+| Piece | Before | Now |
+| --- | --- | --- |
+| `monotonic_nanos` | always 0, so no timer ever expired | the TSC, calibrated against the PIT's latched count |
+| `console_read_byte` | always `None` | COM1, then the AMT SOL mirror |
+| Interrupt hook | a stub | the local-APIC tick runs the shared `signal_irq` |
+| After the POST | `hlt` forever | the boot floor serves the console and sleeps when idle |
+
+`make kumo-console` passes under QEMU (TCG): login, a command, 20 s idle, another command. Guest time stayed within 0.3% of host time over 25 s in three guests, about the resolution of that measurement. **This has not run under crosvm or on the NUC**, and the AMT SOL input path is untested.
+
+**Known limits**
+
+- *Console input is slow in bursts.* Each character of a pasted line takes one 50 ms tick to echo. The kernel delivers the whole burst in one message within 3 ms, and then every thread blocks until the next tick. `ttyd` reads one message per `port_wait`, so messages already queued probably wait for the tick's wake. The fix belongs in KUMO's userland. Typing by hand is unaffected.
+- *`reboot` and `shutdown` do not work from the guest.* The x86 `system_reset` and `system_off` are empty.
+- *The login shell is `kumoza`,* KUMO's recovery shell, because the x86 initrd has no `/bin/brush`. Accounts are locked unless the image is built with a shadow file (`cargo xtask passwd`, or `KUMO_SHADOW`).
+- *KUMO's own x86 checks are still red for older reasons.* `x86-smoke` expects `ABIv3`, and 21 kernel unit tests fail with `arch_x86_64`. Both are the same without `0003`.
+
+**Next slices, in order**
+
+1. **crosvm and the NUC.** Give the KUMO launch in `host/initramfs/startup` a serving mode: `kumo.serve` on the ESP and COM1 input on the crosvm `--serial` device. Then repeat the console lane there.
+2. **PCI and `virtio-blk` on QEMU.** `kumo-virtio` has the queue and block logic, but its only transport is MMIO. It needs PCI enumeration, the modern VirtIO capabilities, BAR grants to userspace, and real interrupts. Start with the interrupts: on x86, `configure_spi_interrupt` and its mask and unmask calls return `true` and do nothing, so a driver would bind a line and never hear from it. MSI-X through the local APIC avoids I/O APIC routing.
+3. **Data disk.** `drv-virtio-blk` in the x86 initrd, a writable second disk with `VIRTIO_BLK_F_FLUSH`, then the 64 MiB pattern check, on QEMU first and crosvm second.
+4. **`virtio-console`, then TAP networking, then vsock and Baton,** one driver at a time as the roadmap says.
+
+Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is already 560 lines.
+
+## Still open from Phase 2
 
 1. **Ten runs: done** (above). A run passes the `--phase 2` gate when Phase 1 passes and the sandboxed KUMO launch reaches `KIMBAP_KUMO_READY` within 30 s. An unsandboxed retry that reaches Sora still fails the run.
 2. **Nested lane.** As for Phase 1, the amd64 Linux KVM runner has not been exercised. It needs an amd64 Linux machine with nested KVM, since development runs on an Apple-silicon Mac and the NUC runs only the appliance.
 3. **Decide on KUMO's pause.** Removing or shortening the 3 s `prompt_pause` window, perhaps behind a `nijigumo.conf` option, is a KUMO change. It would bring launch to Sora near 2 s.
-4. **Land the KUMO fixes upstream,** then move the submodule pin and delete `0001`. That includes the stale `ABIv3` expectation in `xtask x86-niji-smoke`. Whether `0002`'s panic trigger belongs upstream (perhaps alongside an x86 return-address dump like aarch64's) is KUMO's call.
+4. **Land the KUMO fixes upstream,** then move the submodule pin and delete `0001`. That includes the stale `ABIv3` expectation in `xtask x86-niji-smoke`. `0003` is written to KUMO's PLAN/026 and is meant to land there too. Whether `0002`'s panic trigger belongs upstream (perhaps alongside an x86 return-address dump like aarch64's) is KUMO's call.
 5. **Secure Boot and VARS.** The ChromiumOS reference VM enrolls keys into the VARS template with `virt-fw-vars`. Kimbap copies the empty template per run. Decide whether KUMO should boot under enforced Secure Boot before signing Nijigumo.
 6. **Size.** The NUC image is 17.9 MB, up from 14.96 MB in Phase 1. The bzImage compresses the embedded ESP (5.3 MB of payload, including both `initrd.img` and `initrd.img.zst`) and the 4 MiB firmware. Dropping the uncompressed initrd from the ESP is a KUMO image-plan question.
 

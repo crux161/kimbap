@@ -78,12 +78,13 @@ The host can boot KUMO from its ESP under crosvm's guest UEFI firmware. `KIMBAP_
 
 The firmware is ChromiumOS's crosvm build of OVMF: upstream `edk2-stable202211` and ten crosvm patches, pinned in [the firmware lockfile](build/edk2-crosvm.lock) with the patches under `build/edk2-crosvm/`. `make fetch-guest-firmware` needs network access. `make guest-firmware` runs offline in the builder and writes `CROSVM_CODE.fd`, `CROSVM_VARS.fd`, and `SHA256SUMS` to `out/guest-firmware`.
 
-KUMO carries two patches at the pinned commit (see their headers in `build/kumo-patches/`): `0001` is needed for x86 first light, and `0002` adds a debug-only panic trigger that does nothing unless asked. Build KUMO's amd64 image with the KUMO toolchain on the development machine, at console level 7. At KUMO's default level the kernel checks and Sora's serving marker stay off COM1, so a default build never reports `KIMBAP_KUMO_READY`. Then package the staged ESP in the builder. `kumo-esp.py` writes a GPT disk with fixed GUIDs, volume ID, file order, and timestamps, so the same staged tree gives the same image.
+KUMO carries three patches at the pinned commit (see their headers in `build/kumo-patches/`), applied in order. `0001` is needed for x86 first light. `0002` adds a debug-only panic trigger that does nothing unless asked. `0003` starts Phase 3: with `options = kumo.serve` in `nijigumo.conf`, amd64 KUMO stays up and serves a login on COM1 instead of halting after Sora's marker. Build KUMO's amd64 image with the KUMO toolchain on the development machine, at console level 7. At KUMO's default level the kernel checks and Sora's serving marker stay off COM1, so a default build never reports `KIMBAP_KUMO_READY`. Then package the staged ESP in the builder. `kumo-esp.py` writes a GPT disk with fixed GUIDs, volume ID, file order, and timestamps, so the same staged tree gives the same image.
 
 ```sh
 git submodule update --init vendor/kumo
 git -C vendor/kumo apply ../../build/kumo-patches/0001-x86-first-light.patch
 git -C vendor/kumo apply ../../build/kumo-patches/0002-debug-panic-test.patch
+git -C vendor/kumo apply ../../build/kumo-patches/0003-x86-serve-loop.patch
 (cd vendor/kumo && KUMO_CONSOLE_LOGLEVEL=7 cargo xtask image --arch x86_64 --hardware generic-uefi-x86_64)
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kimbap-builder make fetch-guest-firmware
 docker run --rm --network=none --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kimbap-builder make guest-firmware kumo-esp
@@ -96,3 +97,5 @@ Set `KUMO_ESP=/workspace/out/kumo-esp.img` when building an image (with `GUEST_F
 ```sh
 docker run --rm --network=none --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kimbap-builder make kumo-debug
 ```
+
+`make kumo-console` runs the Phase 3 console lane on the development machine, with KUMO's toolchain and `qemu-system-x86_64`. It builds a test image with a throwaway root password (kept under `out/kumo-console`, never printed), then rebuilds the normal image so the test account stays out of it. Two guests boot at once. One serves: the lane logs in over COM1, runs `echo`, leaves the guest idle for 20 s, and runs `echo` again. The other boots without `kumo.serve` and must still print the Phase 2 marker. After the build, `python3 scripts/debug/kumo-console.py test` repeats the boots in under a minute.
