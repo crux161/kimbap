@@ -2,6 +2,29 @@
 
 Written 2026-12-19, updated the same day after KUMO first light, the Phase 2 hardware gate, and the GDB and panic debug lane. Read the [roadmap](../ROADMAP.md) for the architecture and the [README](../README.md) for exact build commands. Phase 3 started on 2026-12-21. This note covers what is true now, what we learned the hard way, and what comes next.
 
+## KUMO is pinned, unpatched
+
+Since 2026-12-22 `vendor/kumo` is a plain commit on KUMO's trunk (`stable/hid-keyboard-shell`), `3765d026`, and `build/kumo-patches` is gone. KUMO took the twelve patches in unchanged, one commit each, as Limb r54 (J988). A last commit repaired KUMO's own two x86 smokes. The patch numbers used below mean these KUMO commits:
+
+| Patch | KUMO commit | What it does |
+| --- | --- | --- |
+| `0001` | `fc0a2b04` | Sora is reached again on x86, and a clean clone builds |
+| `0002` | `bdc89509` | `kumo.panic_test`, a panic on request for the debug lane |
+| `0003` | `24edbc7b` | the serve loop, clock, console input and preemption |
+| `0004` | `b8bfe20f` | MSI-X, PCI discovery and `virtio-blk` |
+| `0005` | `810de769` | the RedoxFS data disk and `redoxprobe` |
+| `0006` | `fed2ada0` | `virtio-console` |
+| `0007` | `a55aa941` | `virtio-net` |
+| `0008` | `38e915af` | the routed network, and fetching a web page |
+| `0009` | `d42e0844` | `virtio-vsock` and the Baton client |
+| `0010` | `a9cd5ef9` | power-off and reboot |
+| `0011` | `4e86038a` | finished processes give back their page tables and stack |
+| `0012` | `9d3c4b9e` | finished TCP connections are reused |
+
+The unpatched pin passes `make kumo-console`, `make kumo-debug` and `scripts/debug/baton-lab.py`, and its amd64 image builds from a clean clone. **It has not run on the NUC yet.** The NUC results below come from the patched tree.
+
+New KUMO work goes into the KUMO repository first. To move the pin, check out the new commit in `vendor/kumo`, rebuild the image, run `make kumo-console`, and commit the submodule.
+
 ## Where things stand
 
 The host boots on the physical Intel NUC7i5DNHE over UEFI PXE, proves KVM, and runs a VM under jailed crosvm. Every timing below comes from 10 AMT-driven cold boots (`scripts/timing/phase1.py nuc`). All 10 passed.
@@ -62,7 +85,7 @@ Each of these cost a NUC boot to find. Keep the fixes.
 
 ## KUMO first light (Phase 2)
 
-On one AMT cold boot of the NUC, jailed crosvm booted KUMO, with one carried patch (see below), from its ESP under crosvm's OVMF and printed `x86_64 MUREX userland online: Sora serving; HALTING.` Startup then stopped crosvm through its control socket, status 0.
+On one AMT cold boot of the NUC, jailed crosvm booted KUMO, with patch `0001`, from its ESP under crosvm's OVMF and printed `x86_64 MUREX userland online: Sora serving; HALTING.` Startup then stopped crosvm through its control socket, status 0.
 
 | Marker (boot clock) | Time |
 | --- | --- |
@@ -91,27 +114,27 @@ The spread is about 20 ms over ten cold boots.
 
 - `build/edk2-crosvm.lock`, `build/edk2-crosvm/` and `build/guest-firmware.sh` (`make fetch-guest-firmware`, `make guest-firmware`). The firmware is ChromiumOS `sys-firmware/edk2-ovmf-crosvm-202211-r9`, upstream `edk2-stable202211` with ten crosvm patches, from chromiumos-overlay `5eab307c`. The tarballs match that overlay's Manifest. It builds offline with Debian's GCC 14. The BaseTools host utilities need GCC 14's new errors relaxed, while the firmware itself builds unmodified. `SECURE_BOOT_ENABLE` is on, as in ChromiumOS, but no keys are enrolled, so Secure Boot is not enforced.
 - `build/kumo-esp.py` (`make kumo-esp`) writes a 10 MiB GPT disk with the staged ESP at 1 MiB, with fixed GUIDs, volume ID, file order and timestamps. Two builds produced identical bytes.
-- `build/kumo-patches/0001-x86-first-light.patch`, which is applied to `vendor/kumo` before `cargo xtask image`.
+- KUMO patch `0001`, applied to `vendor/kumo` before `cargo xtask image` at the time. It is in KUMO's trunk now.
 - `launch_kumo` in `host/initramfs/startup`, staged when the image is built with `KUMO_ESP`.
 - The builder image gained `gcc`, `g++`, `nasm`, `acpica-tools`, `uuid-dev` and `mtools`.
 
 **Debug lane: PASS.** `make kumo-debug` (`scripts/debug/kumo-debug.py`) runs in the builder under QEMU with OVMF and `gdb-multiarch`, about 9 s for both parts.
 
 - *Entry.* GDB stops at `_start_bootinfo` (`0x10012a9`, the ELF entry). `rdi` is `0x42876018`, a v5 `BootInfo` with flags `0x39`, 131 memory regions, and the kernel at `0x1000000+0x90dd30`.
-- *Controlled panic.* `kumo.panic_test` on the boot line (carried patch `0002`) panics the x86 kernel once COM1 is live. GDB stops in `core::panicking::panic_fmt`, and the caller `0x100b0c4` symbolizes to `kernel::x86_bring_up`. That matches the transcript's `TOWER: KERNEL PANIC: panicked at kernel/src/lib.rs:2027:9`. The bundle is `out/kumo-debug/panic/panic.txt`.
+- *Controlled panic.* `kumo.panic_test` on the boot line (KUMO patch `0002`) panics the x86 kernel once COM1 is live. GDB stops in `core::panicking::panic_fmt`, and the caller `0x100b0c4` symbolizes to `kernel::x86_bring_up`. That matches the transcript's `TOWER: KERNEL PANIC: panicked at kernel/src/lib.rs:2027:9`. The bundle is `out/kumo-debug/panic/panic.txt`.
 
 The roadmap's GDB and panic exit-gate item is met under QEMU. A crosvm equivalent (`crosvm run --gdb`) is not wired up. The x86 panic handler prints no return addresses (only the aarch64 one does), so symbolization relies on the GDB stop.
 
-**Upstream KUMO issues found** (both carried in the patch, and worth fixing in KUMO itself)
+**Upstream KUMO issues found** (all but the arm64 one are fixed in KUMO's trunk since J988)
 
 - The x86 lane had rotted. J975 (`5dbce79b`) added a process-koid query to every native program's startup, so the hello self-check sees 5 syscalls. `kernel/src/lib.rs` still demanded 4, and halted before Sora on every x86 boot.
 - A clean clone cannot build. Five vendored crates (`base64ct`, `cpufeatures`, `crypto-common`, `ruzstd`, `typenum`) list `Cargo.lock` in `.cargo-checksum.json`, but the files were never committed. The patch adds copies that match the recorded checksums. The workspace root `Cargo.lock` is not tracked either.
 - The arm64 image needs more than that. From a clean clone, `scripts/relibc-headers.sh` stops on the missing `toolchain/cbindgen/Cargo.lock`, whose hash it checks, and then on the `vendor/relibc` submodule and its two nested ones. The amd64 image needs none of these.
-- `cargo xtask x86-niji-smoke` still fails after the fix, because it expects `NIJIGUMO BOOTINFO Check     ABIv3` while the kernel prints `ABIv5` (since J971). The QEMU boot itself reaches Sora.
+- `cargo xtask x86-niji-smoke` still failed after the patch, because it expected `NIJIGUMO BOOTINFO Check     ABIv3` while the kernel prints `ABIv5` (since J971). The QEMU boot itself reaches Sora.
 
 ## Phase 3 so far: amd64 KUMO stays up
 
-`build/kumo-patches/0003-x86-serve-loop.patch` does KUMO's own planned steps U3c and U4 (PLAN/026). With `options = kumo.serve` in `nijigumo.conf`, the x86 kernel no longer halts after Sora's marker. It prints `x86_64 MUREX userland online: Sora serving; console live.` and serves a login on COM1. Without the word nothing changes, so the Phase 2 marker and gate still hold.
+KUMO patch `0003` does KUMO's own planned steps U3c and U4 (PLAN/026). With `options = kumo.serve` in `nijigumo.conf`, the x86 kernel no longer halts after Sora's marker. It prints `x86_64 MUREX userland online: Sora serving; console live.` and serves a login on COM1. Without the word nothing changes, so the Phase 2 marker and gate still hold.
 
 | Piece | Before | Now |
 | --- | --- | --- |
@@ -134,7 +157,7 @@ The console input is crosvm's own stdin (`--serial ...,stdin=true`), a pipe held
 
 ### PCI and `virtio-blk`
 
-`build/kumo-patches/0004-x86-pci-virtio-blk.patch` lets amd64 KUMO find a disk on PCI and mount it at `/media/DISK`.
+KUMO patch `0004` lets amd64 KUMO find a disk on PCI and mount it at `/media/DISK`.
 
 | Piece | What it does |
 | --- | --- |
@@ -153,7 +176,7 @@ Limits: one disk, bus 0 only, one queue, and one vector. A device without MSI-X 
 
 ### The data disk
 
-`build/kumo-patches/0005-x86-redoxfs-data-disk.patch` puts `redoxfsd` in the amd64 initrd, so a RedoxFS disk mounts at `/media/DISK`. It also adds `redoxprobe fill <seed>` and `redoxprobe sum`. The first writes and flushes a 64 MiB pattern; the second reads the file back and prints its SHA-256 without being told the seed. `redoxprobe` is only in images built with `KUMO_REDOXPROBE=1`, which `make kumo-console` sets for its test image.
+KUMO patch `0005` puts `redoxfsd` in the amd64 initrd, so a RedoxFS disk mounts at `/media/DISK`. It also adds `redoxprobe fill <seed>` and `redoxprobe sum`. The first writes and flushes a 64 MiB pattern; the second reads the file back and prints its SHA-256 without being told the seed. `redoxprobe` is only in images built with `KUMO_REDOXPROBE=1`, which `make kumo-console` sets for its test image.
 
 RedoxFS was chosen over FAT32 because KUMO's FAT server takes 256 bytes per write and walks the cluster chain each time. `redoxfsd` takes up to 4 MiB per write, and each acknowledged write is a committed transaction.
 
@@ -172,7 +195,7 @@ What this does not prove: under crosvm the image is a file in the host's RAM (`/
 
 ### `virtio-console`
 
-`build/kumo-patches/0006-x86-virtio-console.patch` puts KUMO's terminal on a `virtio-console` as well as COM1. Both show the same session, and both accept typing. The kernel log and panics stay on COM1.
+KUMO patch `0006` puts KUMO's terminal on a `virtio-console` as well as COM1. Both show the same session, and both accept typing. The kernel log and panics stay on COM1.
 
 | Piece | What it does |
 | --- | --- |
@@ -199,7 +222,7 @@ Limits:
 
 ### `virtio-net` and the private network
 
-`build/kumo-patches/0007-x86-virtio-net.patch` gives amd64 KUMO a network device, and `host/tools/kimbap-net.c` gives the host the other end.
+KUMO patch `0007` gives amd64 KUMO a network device, and `host/tools/kimbap-net.c` gives the host the other end.
 
 | Piece | What it does |
 | --- | --- |
@@ -260,7 +283,7 @@ Limits:
 
 ### vsock and Baton
 
-`build/kumo-patches/0009-x86-virtio-vsock-baton.patch` gives amd64 KUMO a `virtio-vsock` device, and `host/tools/kimbap-baton.c` answers it on the host. They speak Baton v1, which [baton/protocol](../baton/protocol/README.md) specifies. `vectors.txt` there holds example exchanges that both sides are tested against. KUMO carries a copy, and the lab fails if the two differ.
+KUMO patch `0009` gives amd64 KUMO a `virtio-vsock` device, and `host/tools/kimbap-baton.c` answers it on the host. They speak Baton v1, which [baton/protocol](../baton/protocol/README.md) specifies. `vectors.txt` there holds example exchanges that both sides are tested against. KUMO carries a copy, and the lab fails if the two differ.
 
 | Piece | What it does |
 | --- | --- |
@@ -289,7 +312,7 @@ Limits:
 
 ### Power-off and reboot
 
-`poweroff` and `reboot` in KUMO's shell now end the whole machine, the host included. `build/kumo-patches/0010-x86-power.patch` is KUMO's part.
+`poweroff` and `reboot` in KUMO's shell now end the whole machine, the host included. KUMO patch `0010` is KUMO's part.
 
 | Step | Who |
 | --- | --- |
@@ -352,9 +375,9 @@ Eight patterns take turns, so old data cannot pass for new. The host knows their
 
 That image had patches `0001` to `0011`. **Still to do: repeat it with `0012`**, which so far has only run in QEMU. The guest's RAM should then stay level.
 
-**What the check found: amd64 KUMO never gave back the page tables and the stack of a finished process.** The code that does it was compiled for AArch64 only. A small program cost 36 KiB, so a busy guest would have run out of memory in the end. `build/kumo-patches/0011-x86-free-tables.patch` fixes it. amd64 needs one step more than AArch64: the dying thread still runs on those tables, and the kernel is mapped through them too, so it moves to the kernel's own first. The gate therefore also fails when the guest's RAM (the VMM's `RssShmem`) grows by more than 8 MiB after the first tenth of the rounds.
+**What the check found: amd64 KUMO never gave back the page tables and the stack of a finished process.** The code that does it was compiled for AArch64 only. A small program cost 36 KiB, so a busy guest would have run out of memory in the end. KUMO patch `0011` fixes it. amd64 needs one step more than AArch64: the dying thread still runs on those tables, and the kernel is mapped through them too, so it moves to the kernel's own first. The gate therefore also fails when the guest's RAM (the VMM's `RssShmem`) grows by more than 8 MiB after the first tenth of the rounds.
 
-**The first 30 minutes on the NUC found a second, smaller leak.** That run passed, but the guest's RAM rose in even steps, from 103.4 to 108.2 MiB: 256 KiB every 16 rounds. KUMO's network server never freed the two 4 KiB buffers of a finished TCP connection. `build/kumo-patches/0012-netstack-reuse-sockets.patch` keeps such a socket for the next connection. A limit of 8 MiB alone would have missed this, so look at the shape of the growth as well.
+**The first 30 minutes on the NUC found a second, smaller leak.** That run passed, but the guest's RAM rose in even steps, from 103.4 to 108.2 MiB: 256 KiB every 16 rounds. KUMO's network server never freed the two 4 KiB buffers of a finished TCP connection. KUMO patch `0012` keeps such a socket for the next connection. A limit of 8 MiB alone would have missed this, so look at the shape of the growth as well.
 
 In QEMU, the check fails as it should when the disk changes under the guest, the host's network service dies, the VMM dies, a digest is wrong, or the lease is never renewed. `phase1.py` was fed made-up reports for the rest: too short, a stalled round, a missing round, growing memory, and a run without the jail.
 
@@ -365,7 +388,7 @@ Limits: the disk is in the host's RAM, and the peer is the host itself. The rout
 1. **Other uplinks:** the bridged Ethernet profile for lab tests, and Wi-Fi.
 2. **Ping sockets still leak** in KUMO's network server, about 4 KiB each, and so does each new generation of the network card. smoltcp has no call that closes a ping socket for reuse, so this needs buffers that can be freed. smoltcp's `alloc` feature would give that, but Cargo then also wants `defmt`, which KUMO does not vendor.
 
-Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines, `0004` is 1,970, `0005` is 500, `0006` is 1,900, `0007` is 2,000, `0008` is 200, `0009` is 2,360, `0010` is 1,080, `0011` is 220 and `0012` is 140.
+Most of this is KUMO code, so it goes into the KUMO repository, and Kimbap then moves its pin.
 
 ## Still open from Phase 2
 

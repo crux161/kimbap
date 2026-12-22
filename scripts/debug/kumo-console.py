@@ -21,7 +21,7 @@
          `reboot`: KUMO must stop the disk, come up again and still report the pattern's
          SHA-256. Then `poweroff` must end QEMU.
 
-Needs build/kumo-patches/0001 to 0012 applied to vendor/kumo, and mtools. Exit status 0 means
+Needs vendor/kumo at its pinned commit, KUMO's toolchain, and mtools. Exit status 0 means
 every check passed. Transcripts land in --out/{serve,halt,disk,rodisk,data,data-after,vcon,net,power}.log;
 vcon's COM1 is in vcon-com1.log.
 """

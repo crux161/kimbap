@@ -78,22 +78,10 @@ The host can boot KUMO from its ESP under crosvm's guest UEFI firmware. `KIMBAP_
 
 The firmware is ChromiumOS's crosvm build of OVMF: upstream `edk2-stable202211` and ten crosvm patches, pinned in [the firmware lockfile](build/edk2-crosvm.lock) with the patches under `build/edk2-crosvm/`. `make fetch-guest-firmware` needs network access. `make guest-firmware` runs offline in the builder and writes `CROSVM_CODE.fd`, `CROSVM_VARS.fd`, and `SHA256SUMS` to `out/guest-firmware`.
 
-KUMO carries twelve patches at the pinned commit (see their headers in `build/kumo-patches/`), applied in order. `0001` is needed for x86 first light. `0002` adds a debug-only panic trigger that does nothing unless asked. `0003` starts Phase 3: with `options = kumo.serve` in `nijigumo.conf`, amd64 KUMO stays up and serves a login on COM1 instead of halting after Sora's marker. `0004` adds MSI-X device interrupts, PCI discovery, and the VirtIO PCI transport, so that KUMO mounts a writable `virtio-blk` disk. `0005` adds the RedoxFS server and a 64 MiB write-and-verify tool for that disk. `0006` puts KUMO's terminal on `virtio-console` as well as COM1. `0007` gives KUMO a network over `virtio-net`. `0008` makes that network work behind a real network card, and lets the network probe fetch a web page. `0009` adds `virtio-vsock` and the `baton` command, which asks the host about itself. `0010` makes `poweroff` and `reboot` work, for the host as well if it offers that. `0011` gives back the memory of finished processes. `0012` does the same for finished TCP connections. Build KUMO's amd64 image with the KUMO toolchain on the development machine, at console level 7. At KUMO's default level the kernel checks and Sora's serving marker stay off COM1, so a default build never reports `KIMBAP_KUMO_READY`. Then package the staged ESP in the builder. `kumo-esp.py` writes a GPT disk with fixed GUIDs, volume ID, file order, and timestamps, so the same staged tree gives the same image.
+KUMO is the `vendor/kumo` submodule, pinned to a commit on KUMO's own trunk and built unmodified. KUMO code belongs in the KUMO repository, and Baton is the only protocol the two share. Kimbap first carried its amd64 work as twelve patches. KUMO took them in as J988, and [the handoff](docs/HANDOFF.md#kumo-is-pinned-unpatched) lists them. With `options = kumo.serve` in `nijigumo.conf`, amd64 KUMO stays up and serves a login. Without it, KUMO halts after Sora's marker. Build KUMO's amd64 image with the KUMO toolchain on the development machine, at console level 7. At KUMO's default level the kernel checks and Sora's serving marker stay off COM1, so a default build never reports `KIMBAP_KUMO_READY`. Then package the staged ESP in the builder. `kumo-esp.py` writes a GPT disk with fixed GUIDs, volume ID, file order, and timestamps, so the same staged tree gives the same image.
 
 ```sh
 git submodule update --init vendor/kumo
-git -C vendor/kumo apply ../../build/kumo-patches/0001-x86-first-light.patch
-git -C vendor/kumo apply ../../build/kumo-patches/0002-debug-panic-test.patch
-git -C vendor/kumo apply ../../build/kumo-patches/0003-x86-serve-loop.patch
-git -C vendor/kumo apply ../../build/kumo-patches/0004-x86-pci-virtio-blk.patch
-git -C vendor/kumo apply ../../build/kumo-patches/0005-x86-redoxfs-data-disk.patch
-git -C vendor/kumo apply ../../build/kumo-patches/0006-x86-virtio-console.patch
-git -C vendor/kumo apply ../../build/kumo-patches/0007-x86-virtio-net.patch
-git -C vendor/kumo apply ../../build/kumo-patches/0008-x86-routed-network.patch
-git -C vendor/kumo apply ../../build/kumo-patches/0009-x86-virtio-vsock-baton.patch
-git -C vendor/kumo apply ../../build/kumo-patches/0010-x86-power.patch
-git -C vendor/kumo apply ../../build/kumo-patches/0011-x86-free-tables.patch
-git -C vendor/kumo apply ../../build/kumo-patches/0012-netstack-reuse-sockets.patch
 (cd vendor/kumo && KUMO_CONSOLE_LOGLEVEL=7 cargo xtask image --arch x86_64 --hardware generic-uefi-x86_64)
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kimbap-builder make fetch-guest-firmware
 docker run --rm --network=none --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kimbap-builder make guest-firmware kumo-esp

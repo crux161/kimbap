@@ -8,7 +8,7 @@ paused behind its GDB stub (-S -gdb):
   entry  GDB stops at _start_bootinfo (the ELF entry), reads rdi and checks that
          it points at a current-ABI BootInfo: version, regions, kernel placement.
   panic  nijigumo.conf gains `options = kumo.panic_test`, which makes the x86
-         kernel panic once COM1 is live (build/kumo-patches/0002). GDB stops in
+         kernel panic once COM1 is live (KUMO's own test word). GDB stops in
          core::panicking::panic_fmt, and the caller's return address is
          symbolized against kumo-kernel.elf beside the TOWER: KERNEL PANIC line.
 
