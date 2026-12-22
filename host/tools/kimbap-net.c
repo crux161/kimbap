@@ -1,6 +1,6 @@
 // Give a command's guest a private network: a bridge, a TAP and the services on it.
 //
-//   kimbap-net [-e] [-n NAME=ADDRESS] [-u UPLINK -r RESOLVER] LABEL COMMAND [ARG...]
+//   kimbap-net [-e] [-n NAME=ADDRESS] [-s STATE] [-u UPLINK -r RESOLVER] LABEL COMMAND [ARG...]
 //
 // Makes the bridge kimbap0 at 10.77.0.1/24 with one TAP port, then runs COMMAND
 // with each "@TAP@" in ARG replaced by the TAP's file descriptor and "@MAC@" by
@@ -20,6 +20,9 @@
 // under .kimbap stay here. IPv4 only.
 //
 // -n answers one more local name, such as peer.kimbap=192.0.2.1.
+//
+// -s keeps the state of the network in the file STATE, as Baton's GetNetworkState
+// reports it (baton/protocol/README.md), and holds a lock on it while that is true.
 //
 // With -e, for tests and without -u, there is also a TCP echo server on port 7, and success
 // needs the guest to take a lease, look host.kimbap up and finish an echo within
@@ -44,6 +47,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
@@ -78,6 +82,7 @@ static uint32_t resolver;    // where the uplink's DNS server is
 static struct in_addr extra;  // what -n names, and its name in DNS form
 static uint8_t extra_name[256];
 static bool made;            // this process owns the bridge and the rules
+static int published = -1;   // what -s names
 
 static double now(void)
 {
@@ -273,6 +278,26 @@ static bool carrier(const char *name)
 
 static double first_request, leased, looked_up, echoed, resolved;
 static size_t echo_bytes;
+
+// Baton's GetNetworkState reply, in the file for -s.
+static void publish(void)
+{
+    static uint8_t last[16];
+    enum { PRESENT = 1, CARRIER = 2, LEASED = 4, UPLINK = 8, UPLINK_CARRIER = 16, RESOLVER = 32 };
+    if (published < 0)
+        return;
+    struct { uint32_t flags, guest, host; uint8_t prefix, zero[3]; } body = {
+        PRESENT, htonl(GUEST_IP), htonl(HOST_IP), PREFIX, { 0 } };
+    _Static_assert(sizeof(body) == sizeof(last), "state layout");
+    body.flags |= (carrier(BRIDGE) ? CARRIER : 0) | (leased ? LEASED : 0) | (resolved ? RESOLVER : 0);
+    if (uplink)
+        body.flags |= UPLINK | (carrier(uplink) ? UPLINK_CARRIER : 0);
+    if (!memcmp(&body, last, sizeof(last)))
+        return;
+    if (pwrite(published, &body, sizeof(body), 0) != sizeof(body))
+        die("state file");
+    memcpy(last, &body, sizeof(last));
+}
 
 // Separate facts: which uplink is configured and whether it has carrier, whether its resolver has
 // ever answered, whether a VMM is on the bridge, and whether its guest has taken its address.
@@ -561,8 +586,9 @@ static bool serve(int parent, bool test, int dhcp, int dns, int listener)
             fds[8 + i].fd = lookups[i].fd;
             fds[8 + i].events = POLLIN;
         }
-        // With an uplink, look once a second for a pulled cable and for lookups nobody answered.
-        if (poll(fds, 8 + LOOKUPS, uplink ? 1000 : -1) < 0) {
+        // Look once a second for a cable that was pulled and for lookups nobody answered.
+        publish();
+        if (poll(fds, 8 + LOOKUPS, uplink || published >= 0 ? 1000 : -1) < 0) {
             if (errno != EINTR)
                 die("poll");
             continue;
@@ -644,19 +670,22 @@ static bool name_host(char *text)
 int main(int argc, char **argv)
 {
     bool test = false, valid = true;
+    const char *state_file = NULL;
     struct in_addr server = { 0 };
-    for (int option; (option = getopt(argc, argv, "+en:u:r:")) != -1;)
+    for (int option; (option = getopt(argc, argv, "+en:s:u:r:")) != -1;)
         if (option == 'e')
             test = true;
         else if (option == 'n')
             valid &= name_host(optarg);
+        else if (option == 's')
+            state_file = optarg;
         else if (option == 'u')
             uplink = optarg;
         else
             valid &= option == 'r' && inet_pton(AF_INET, optarg, &server) == 1;
     resolver = ntohl(server.s_addr);
     if (!valid || argc - optind < 2 || !uplink != !resolver || (uplink && (test || strlen(uplink) >= IFNAMSIZ))) {
-        fprintf(stderr, "usage: kimbap-net [-e] [-n NAME=ADDRESS] [-u UPLINK -r RESOLVER] LABEL COMMAND [ARG...]\n");
+        fprintf(stderr, "usage: kimbap-net [-e] [-n NAME=ADDRESS] [-s STATE] [-u UPLINK -r RESOLVER] LABEL COMMAND [ARG...]\n");
         return 2;
     }
     argc -= optind - 1;
@@ -672,6 +701,12 @@ int main(int argc, char **argv)
         die("pipe");
     if (uplink)
         route_network();
+    if (state_file) {
+        published = open(state_file, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (published < 0 || flock(published, LOCK_EX | LOCK_NB))
+            die(state_file);
+        publish();
+    }
     pid_t services = fork();
     if (services == 0) {
         made = false;
@@ -683,6 +718,9 @@ int main(int argc, char **argv)
     if (services < 0)
         die("fork");
     close(ends[0]);
+    // The services alone hold the lock now.
+    if (published >= 0)
+        close(published);
     stamp("KIMBAP_NET_UP", BRIDGE " 10.77.0.1/24 mtu %d guest " GUEST_MAC, MTU);
 
     pid_t child = fork();

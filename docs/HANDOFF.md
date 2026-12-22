@@ -259,13 +259,42 @@ Limits:
 - *A killed `kimbap-net` leaves its bridge and rules behind.* The rules stay in force, so nothing opens up, but the next start fails until the bridge is deleted.
 - *The first wired PCI interface wins.* USB Ethernet and a choice between two ports are not handled.
 
+### vsock and Baton
+
+`build/kumo-patches/0009-x86-virtio-vsock-baton.patch` gives amd64 KUMO a `virtio-vsock` device, and `host/tools/kimbap-baton.c` answers it on the host. They speak Baton v1, which [baton/protocol](../baton/protocol/README.md) specifies. `vectors.txt` there holds example exchanges that both sides are tested against. KUMO carries a copy, and the lab fails if the two differ.
+
+| Piece | What it does |
+| --- | --- |
+| `lib/kumo-virtio/src/vsock.rs` | the device's three queues and one stream that the guest opens, with flow control both ways |
+| `userland/servers/drv-virtio-vsock` | carries that stream between a channel and the host's port 4050, and no other port |
+| `userland/baton` | the protocol's client: `baton caps`, `baton net` and `baton check` in Sora's shell |
+| `userland/sora/src/main.rs` | gives each `baton` run a connection of its own, and gives one to no other program |
+| `host/tools/kimbap-baton.c` | wraps the VMM's command, listens on CID 2 port 4050, and answers from a child that has its own user, an empty root and no capabilities |
+| `kimbap-net -s FILE` | keeps the facts `GetNetworkState` reports, and holds a lock on the file while they are true |
+
+- The guest can ask who the host is, ask what the host knows of its network, and send an echo. **Nothing in it can change the host yet.** `PowerOff` and `Reboot` have numbers, and the host refuses them.
+- The host serves only the CID it gave its VM. The kernel drops packets with a forged one.
+- A frame is at most 4 KiB. A guest that sends half a frame, or takes no replies, loses its connection after 5 s, and meanwhile the other connections are served.
+- If `kimbap-net` dies, the host says the network state is unavailable instead of repeating old facts.
+- `leased=no` is normal until a program in KUMO uses the network, since KUMO takes its lease then.
+- KUMO picks its first port from its clock. The host can still hold a connection of the VM that had this CID a moment ago, and refuses a new one from the same port.
+
+`scripts/debug/baton-lab.py` checks both sides against a peer that breaks the rules. It fails, as it should, when the daemon serves any CID, has no deadlines, trusts a stale network file, or keeps running as root.
+
+**It passes under jailed crosvm on the NUC**, in 3 of 3 AMT cold boots on 2026-12-21. In each, `baton check` passed, with 1 MiB echoed exactly in about 40 ms. The guest on the routed network was then told of its lease, the uplink and the working resolver. These are three boots, not a 10-run gate. The peers that break rules were tested in the lab only.
+
+Limits:
+
+- *One connection at a time from KUMO.* A second `baton` ends the first one's connection. The host serves up to four.
+- *One VM.* The host's port is fixed, so a second `kimbap-baton` cannot start.
+
 **Next slices, in order**
 
-1. **vsock and Baton,** one driver at a time as the roadmap says.
-2. **The rest of the Phase 3 gate:** 30 minutes of I/O, and 10 poweroff and 10 reboot cycles, which first need `system_off` and `system_reset` on x86.
+1. **`PowerOff` and `Reboot` over Baton.** KUMO must stop its programs, flush its disks and end itself, which first needs `system_off` and `system_reset` on x86. The host needs a deadline for a guest that does not finish.
+2. **The rest of the Phase 3 gate:** 30 minutes of I/O, and 10 poweroff and 10 reboot cycles.
 3. **Other uplinks:** the bridged Ethernet profile for lab tests, and Wi-Fi.
 
-Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines, `0004` is 1,970, `0005` is 500, `0006` is 1,900, `0007` is 2,000 and `0008` is 200.
+Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines, `0004` is 1,970, `0005` is 500, `0006` is 1,900, `0007` is 2,000, `0008` is 200 and `0009` is 2,360.
 
 ## Still open from Phase 2
 

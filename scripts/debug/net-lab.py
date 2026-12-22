@@ -317,12 +317,14 @@ def guest_checks(guest, beyond, lan, log):
         link("lan0", up=False)
     time.sleep(1.5)
     check("a pulled cable is reported", "up0 carrier off" in log.read_text())
+    check("and Baton's state says so", state(log.parent / "state") == (NO_CABLE, True))
     with lan.inside():
         link("lan0")
         with contextlib.suppress(OSError):
             route("10.77.0.0", 24, UPLINK)
     time.sleep(1.5)
     check("and its return", log.read_text().rstrip().splitlines()[-1].split("\t")[-1].startswith("uplink up0 carrier on"))
+    check("in Baton's state too", state(log.parent / "state") == (NO_CABLE | 16, True))
     with guest.inside():
         check("the network works again afterwards", echoes(WEB, 65536))
 
@@ -334,6 +336,24 @@ def stand_in(fd):
         socket.send_fds(s, [b"tap"], [fd])
         os.close(fd)
         s.recv(1)
+
+
+# There is a network, it has a VMM, no lease was taken, there is an uplink and its resolver answered.
+NO_CABLE = 1 | 2 | 8 | 32
+
+
+def state(path):
+    """The flags kimbap-net -s keeps for Baton, and whether it is still there to keep them. The
+    addresses must always be right."""
+    with path.open("rb") as file:
+        flags, *rest = struct.unpack("<I4s4sB3s", file.read())
+        check("the state file has the guest's and host's addresses",
+              rest == [socket.inet_aton(GUEST), socket.inet_aton(BRIDGE), 24, bytes(3)])
+        try:
+            fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return flags, True
+        return flags, False
 
 
 def forwarding(name):
@@ -371,7 +391,7 @@ def main():
     if not command:
         route("0.0.0.0", 0, LAN)
     beyond = Lan(lan)
-    options = [tool, "-n", f"peer.kimbap={WEB}", "-u", "up0", "-r", LAN, "lab"]
+    options = [tool, "-n", f"peer.kimbap={WEB}", "-s", work / "state", "-u", "up0", "-r", LAN, "lab"]
     if command:
         with lan.inside():
             server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -384,7 +404,7 @@ def main():
         print(f"its servers saw: {beyond.clients}; frames with the guest's subnet: {len(beyond.leaks)}", flush=True)
         os._exit(result)
 
-    refused = subprocess.run(options[:3] + ["-u", "nowhere0", "-r", LAN, "lab", "true"], capture_output=True, text=True)
+    refused = subprocess.run(options[:5] + ["-u", "nowhere0", "-r", LAN, "lab", "true"], capture_output=True, text=True)
     check("an uplink without an address is refused", refused.returncode == 1 and "KIMBAP_NET_FAILED" in refused.stdout)
     for attempt in ("first", "second"):
         listener = socket.socket(socket.AF_UNIX)
@@ -419,6 +439,7 @@ def main():
         check("the bridge is gone and the uplink forwards nothing",
               not Path("/sys/class/net/kimbap0").exists() and "kimbap0" not in Path("/proc/net/dev").read_text()
               and forwarding("up0") == "0")
+        check("nobody vouches for the state file any more", not state(work / "state")[1])
     if failed:
         print(log.read_text())
     print("net lab FAIL" if failed else "net lab PASS")

@@ -1,0 +1,2357 @@
+Phase 3: amd64 KUMO talks to the host over a virtio socket (apply after 0008).
+
+- kumo-virtio gains a virtio-vsock engine for one stream the guest opens, with
+  flow control in both directions. Nothing can connect to the guest.
+- drv-virtio-vsock carries that stream between a channel and the host's port 4050,
+  and no other port.
+- `baton caps|net|check` in Sora's shell is the client of Baton v1, the protocol in
+  Kimbap's baton/protocol. Sora gives each run a connection of its own, and gives
+  one to no other program.
+- The capability that `payload fetch` and `baton` hand to a program is taken once,
+  so no program started meanwhile can receive it too.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 44833287..d6d2c7b3 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -41,6 +41,7 @@ members = [
+     "userland/ax4idle",
+     "userland/asidpair",
+     "userland/args",
++    "userland/baton",
+     "userland/cat",
+     "userland/bmp-view",
+     "userland/wc",
+@@ -73,6 +74,7 @@ members = [
+     "userland/servers/drv-virtio-blk",
+     "userland/servers/drv-virtio-console",
+     "userland/servers/drv-virtio-net",
++    "userland/servers/drv-virtio-vsock",
+     "userland/servers/fatfs",
+     "userland/servers/redoxfsd",
+     "userland/servers/identityd",
+diff --git a/lib/kumo-abi/src/initrd.rs b/lib/kumo-abi/src/initrd.rs
+index 4ecb8a01..83a392ee 100644
+--- a/lib/kumo-abi/src/initrd.rs
++++ b/lib/kumo-abi/src/initrd.rs
+@@ -49,6 +49,10 @@ pub const DRV_VIRTIO_BLK_PATH: &str = "bin/drv-virtio-blk";
+ pub const DRV_VIRTIO_CONSOLE_PATH: &str = "bin/drv-virtio-console";
+ /// The virtio network driver, a frame provider for netstack.
+ pub const DRV_VIRTIO_NET_PATH: &str = "bin/drv-virtio-net";
++/// The virtio socket driver, which carries a program's bytes to the host's Baton service.
++pub const DRV_VIRTIO_VSOCK_PATH: &str = "bin/drv-virtio-vsock";
++/// The Baton client, launched by Sora's `baton` word with a stream from that driver.
++pub const BATON_PATH: &str = "bin/baton";
+ pub const FAT32_IMG_PATH: &str = "bin/fat32.img";
+ /// The identity service (PLAN/012): handed `/etc/passwd`, `/etc/group` and `/etc/shadow` as one
+ /// read-only bundle, it answers `verify` and `lookup` and is the only process that checks a
+diff --git a/lib/kumo-abi/src/lib.rs b/lib/kumo-abi/src/lib.rs
+index 27622ff3..55f70b86 100644
+--- a/lib/kumo-abi/src/lib.rs
++++ b/lib/kumo-abi/src/lib.rs
+@@ -23,16 +23,16 @@ pub use boot::{
+ pub use call::{pack_call_payload, unpack_call_payload, CALL_WORDS, MAX_CALL_BYTES};
+ pub use initrd::{
+     entries, entry_paths, entry_table_bytes, find_entry, find_file, InitrdEntry, InitrdError,
+-    InitrdFile, ACTORCALL_PATH, ARGS_PATH, AUTOEXEC_PATH, BMP_VIEW_PATH, BRUSH_PATH, CAT_PATH,
+-    DRV_BLK_PATH, DRV_FB_PATH, DRV_GPU_PATH, DRV_I2C_HID_PATH, DRV_NVME_PATH, DRV_SERIAL_PATH,
+-    DRV_THERMAL_PATH, DRV_VIRTIO_BLK_PATH, DRV_VIRTIO_CONSOLE_PATH, DRV_VIRTIO_NET_PATH,
+-    DRV_XHCI_PATH, FAT32_IMG_PATH, FATFS_PATH, GFX_CLIENT_PATH, GFX_HOLD_PATH, GFX_KEYS_PATH,
+-    GPU_CONTAIN_CLIENT_PATH, GPU_CONTAIN_SERVER_PATH, GPU_LANE_PATH, GROUP_PATH, HELLO_PATH,
+-    HOSTNAME_PATH, IDENTITYD_PATH, INITRD_HEADER_LEN, INITRD_MAX_ENTRIES, INITRD_TABLE_MAX,
+-    KILO_PATH, LS_PATH, LUA_REPL_PATH, NETPROBE_PATH, NETSTACK_PATH, PASSWD_PATH, PAYLOADD_PATH,
+-    PAYLOAD_PIN_PATH, REDOXFSD_PATH, REDOXPROBE_PATH, RELIBC_SMOKE_PATH, SHADOW_PATH,
+-    SORA_INIT_PATH, STD_SMOKE_PATH, SVC_HEALTH_PATH, SYSCTL_CONF_PATH, THREADS_PATH, TTYD_PATH,
+-    WC_PATH,
++    InitrdFile, ACTORCALL_PATH, ARGS_PATH, AUTOEXEC_PATH, BATON_PATH, BMP_VIEW_PATH, BRUSH_PATH,
++    CAT_PATH, DRV_BLK_PATH, DRV_FB_PATH, DRV_GPU_PATH, DRV_I2C_HID_PATH, DRV_NVME_PATH,
++    DRV_SERIAL_PATH, DRV_THERMAL_PATH, DRV_VIRTIO_BLK_PATH, DRV_VIRTIO_CONSOLE_PATH,
++    DRV_VIRTIO_NET_PATH, DRV_VIRTIO_VSOCK_PATH, DRV_XHCI_PATH, FAT32_IMG_PATH, FATFS_PATH,
++    GFX_CLIENT_PATH, GFX_HOLD_PATH, GFX_KEYS_PATH, GPU_CONTAIN_CLIENT_PATH,
++    GPU_CONTAIN_SERVER_PATH, GPU_LANE_PATH, GROUP_PATH, HELLO_PATH, HOSTNAME_PATH, IDENTITYD_PATH,
++    INITRD_HEADER_LEN, INITRD_MAX_ENTRIES, INITRD_TABLE_MAX, KILO_PATH, LS_PATH, LUA_REPL_PATH,
++    NETPROBE_PATH, NETSTACK_PATH, PASSWD_PATH, PAYLOADD_PATH, PAYLOAD_PIN_PATH, REDOXFSD_PATH,
++    REDOXPROBE_PATH, RELIBC_SMOKE_PATH, SHADOW_PATH, SORA_INIT_PATH, STD_SMOKE_PATH,
++    SVC_HEALTH_PATH, SYSCTL_CONF_PATH, THREADS_PATH, TTYD_PATH, WC_PATH,
+ };
+ pub use object::{Handle, KoId, ObjectKind, Rights, Signals, INVALID_HANDLE};
+ pub use sys::{
+diff --git a/lib/kumo-virtio/src/buffers.rs b/lib/kumo-virtio/src/buffers.rs
+index 82060c6b..6240ad6a 100644
+--- a/lib/kumo-virtio/src/buffers.rs
++++ b/lib/kumo-virtio/src/buffers.rs
+@@ -205,7 +205,7 @@ pub(crate) mod fake {
+         used: u16,
+     }
+ 
+-    /// A device with a receive and a transmit queue that works on its queues only when told to, as a host thread does.
++    /// A device with a receive, a transmit and an event queue that works on its queues only when told to, as a host thread does.
+     pub struct Device {
+         ram: Ram,
+         pub id: u32,
+@@ -217,7 +217,7 @@ pub(crate) mod fake {
+         pub accepted: [u32; 2],
+         driver_sel: u32,
+         queue: usize,
+-        rings: [Ring; 2],
++        rings: [Ring; 3],
+         pub notified: Vec<u32>,
+     }
+ 
+@@ -285,13 +285,22 @@ pub(crate) mod fake {
+ 
+         /// Fill one receive buffer with `message`; false when the guest left none.
+         pub fn deliver(&mut self, message: &[u8]) -> bool {
+-            let Some((head, at, len, flags)) = self.pop(0) else {
++            self.fill(0, message)
++        }
++
++        /// Report something on the event queue.
++        pub fn event(&mut self, message: &[u8]) {
++            assert!(self.fill(2, message));
++        }
++
++        fn fill(&mut self, queue: usize, message: &[u8]) -> bool {
++            let Some((head, at, len, flags)) = self.pop(queue) else {
+                 return false;
+             };
+             assert_eq!(flags, split_ring::DESC_F_WRITE);
+             assert!(message.len() <= len);
+             self.ram.borrow_mut()[at..at + message.len()].copy_from_slice(message);
+-            self.complete(0, u32::from(head), message.len() as u32);
++            self.complete(queue, u32::from(head), message.len() as u32);
+             true
+         }
+ 
+diff --git a/lib/kumo-virtio/src/lib.rs b/lib/kumo-virtio/src/lib.rs
+index 312d6f64..96c12f77 100644
+--- a/lib/kumo-virtio/src/lib.rs
++++ b/lib/kumo-virtio/src/lib.rs
+@@ -13,6 +13,7 @@ pub mod console;
+ pub mod mapped;
+ pub mod net;
+ pub mod pci;
++pub mod vsock;
+ 
+ pub mod mmio {
+     pub const MAGIC: u32 = 0x7472_6976;
+@@ -53,9 +54,11 @@ pub mod ids {
+     pub const NETWORK: u32 = 1;
+     pub const BLOCK: u32 = 2;
+     pub const CONSOLE: u32 = 3;
++    pub const SOCKET: u32 = 19;
+     pub const TRANSITIONAL_NETWORK: u32 = 0x1000;
+     pub const TRANSITIONAL_BLOCK: u32 = 0x1001;
+     pub const TRANSITIONAL_CONSOLE: u32 = 0x1003;
++    pub const TRANSITIONAL_SOCKET: u32 = 0x1012;
+ }
+ 
+ pub mod block {
+@@ -142,6 +145,8 @@ pub enum Error {
+     DriverRejected,
+     /// A network device without a usable address of its own.
+     MissingMac,
++    /// A socket device without an address a guest can have.
++    MissingCid,
+     /// The device used a buffer it was not given.
+     UsedRingInvalid,
+ }
+diff --git a/lib/kumo-virtio/src/pci.rs b/lib/kumo-virtio/src/pci.rs
+index 553af085..96c32d90 100644
+--- a/lib/kumo-virtio/src/pci.rs
++++ b/lib/kumo-virtio/src/pci.rs
+@@ -46,6 +46,11 @@ pub fn is_net(function: &Function) -> bool {
+     is_device(function, ids::NETWORK, ids::TRANSITIONAL_NETWORK)
+ }
+ 
++/// Whether a function is a virtio socket device, by either ID it can carry.
++pub fn is_vsock(function: &Function) -> bool {
++    is_device(function, ids::SOCKET, ids::TRANSITIONAL_SOCKET)
++}
++
+ fn is_device(function: &Function, modern: u32, transitional: u32) -> bool {
+     function.endpoint
+         && function.vendor == VENDOR
+@@ -248,8 +253,8 @@ pub struct PciTransport<W> {
+     notify: [Option<u32>; MAX_QUEUES],
+ }
+ 
+-/// The most queues a driver here uses: a console's receive and transmit queues.
+-const MAX_QUEUES: usize = 2;
++/// The most queues a driver here uses: a socket device's receive, transmit and event queues.
++const MAX_QUEUES: usize = 3;
+ 
+ impl<W: Window> PciTransport<W> {
+     pub fn new(window: W, layout: Layout, device_id: u32) -> Self {
+diff --git a/lib/kumo-virtio/src/vsock.rs b/lib/kumo-virtio/src/vsock.rs
+new file mode 100644
+index 00000000..c60c32d3
+--- /dev/null
++++ b/lib/kumo-virtio/src/vsock.rs
+@@ -0,0 +1,855 @@
++//! The virtio socket device (virtio 1.2 section 5.10), used for one stream the guest opens to
++//! the host. Queue 0 brings packets in, queue 1 takes them out and queue 2 reports that the
++//! device started over. Each buffer is a [`HEADER_LEN`]-byte header and at most [`PAYLOAD`] bytes.
++//!
++//! Nothing can connect to the guest: a request from outside is refused. Each side tells the
++//! other how much room it has, so a sender stops by itself. Bytes the guest has not used yet stay
++//! in the receive buffers they arrived in.
++
++use crate::blk::DmaRegion;
++use crate::buffers::{BufferQueue, Shape};
++use crate::{ids, mmio, negotiate, start_device, Error, MmioIdentity, RegisterIo};
++
++/// Streams, which a device without any feature bits has too.
++pub const FEATURE_STREAM: u64 = 1 << 0;
++/// The host's address.
++pub const HOST_CID: u64 = 2;
++pub const HEADER_LEN: usize = 44;
++/// The most stream bytes one buffer holds.
++pub const PAYLOAD: usize = 2048;
++pub const RECEIVE_BUFFERS: u16 = 8;
++pub const TRANSMIT_BUFFERS: u16 = 4;
++/// How many bytes the host may send ahead of the guest: what the receive buffers hold.
++pub const RECEIVE_ROOM: u32 = RECEIVE_BUFFERS as u32 * PAYLOAD as u32;
++const EVENT_BUFFERS: u16 = 4;
++const EVENT_LEN: usize = 4;
++const RECEIVE: u16 = 0;
++const TRANSMIT: u16 = 1;
++const EVENTS: u16 = 2;
++/// The lowest of the guest's ports; each connection takes the next one up.
++const FIRST_PORT: u32 = 1024;
++const STREAM: u16 = 1;
++/// A shutdown that ends both directions.
++const SHUTDOWN_BOTH: u32 = 3;
++
++mod op {
++    pub const REQUEST: u16 = 1;
++    pub const RESPONSE: u16 = 2;
++    pub const RST: u16 = 3;
++    pub const SHUTDOWN: u16 = 4;
++    pub const RW: u16 = 5;
++    pub const CREDIT_UPDATE: u16 = 6;
++    pub const CREDIT_REQUEST: u16 = 7;
++}
++
++const PACKETS: usize = HEADER_LEN + PAYLOAD;
++const RECEIVE_SHAPE: Shape = Shape {
++    buffers: RECEIVE_BUFFERS,
++    buffer_len: PACKETS,
++};
++const TRANSMIT_SHAPE: Shape = Shape {
++    buffers: TRANSMIT_BUFFERS,
++    buffer_len: PACKETS,
++};
++const EVENT_SHAPE: Shape = Shape {
++    buffers: EVENT_BUFFERS,
++    buffer_len: EVENT_LEN,
++};
++
++/// How many bytes of contiguous, zeroed DMA memory [`Vsock::start`] needs.
++pub fn region_len() -> Result<usize, Error> {
++    Ok(RECEIVE_SHAPE.span()? + TRANSMIT_SHAPE.span()? + EVENT_SHAPE.span()?)
++}
++
++/// `virtio_vsock_hdr`.
++#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
++struct Header {
++    src_cid: u64,
++    dst_cid: u64,
++    src_port: u32,
++    dst_port: u32,
++    len: u32,
++    kind: u16,
++    op: u16,
++    flags: u32,
++    /// The sender's receive room, and how many bytes it has used so far.
++    room: u32,
++    used: u32,
++}
++
++impl Header {
++    fn encode(&self) -> [u8; HEADER_LEN] {
++        let mut out = [0; HEADER_LEN];
++        out[0..8].copy_from_slice(&self.src_cid.to_le_bytes());
++        out[8..16].copy_from_slice(&self.dst_cid.to_le_bytes());
++        out[16..20].copy_from_slice(&self.src_port.to_le_bytes());
++        out[20..24].copy_from_slice(&self.dst_port.to_le_bytes());
++        out[24..28].copy_from_slice(&self.len.to_le_bytes());
++        out[28..30].copy_from_slice(&self.kind.to_le_bytes());
++        out[30..32].copy_from_slice(&self.op.to_le_bytes());
++        out[32..36].copy_from_slice(&self.flags.to_le_bytes());
++        out[36..40].copy_from_slice(&self.room.to_le_bytes());
++        out[40..44].copy_from_slice(&self.used.to_le_bytes());
++        out
++    }
++
++    fn decode(raw: &[u8; HEADER_LEN]) -> Self {
++        let half = |at: usize| u16::from_le_bytes([raw[at], raw[at + 1]]);
++        let word = |at: usize| u32::from(half(at)) | u32::from(half(at + 2)) << 16;
++        let long = |at: usize| u64::from(word(at)) | u64::from(word(at + 4)) << 32;
++        Self {
++            src_cid: long(0),
++            dst_cid: long(8),
++            src_port: word(16),
++            dst_port: word(20),
++            len: word(24),
++            kind: half(28),
++            op: half(30),
++            flags: word(32),
++            room: word(36),
++            used: word(40),
++        }
++    }
++}
++
++/// The guest's side of its one connection.
++struct Stream {
++    port: u32,
++    host_port: u32,
++    open: bool,
++    /// Bytes sent, and what the host last said of its room and of how many it has used.
++    sent: u32,
++    host_room: u32,
++    host_used: u32,
++    /// Bytes used here, and how many of them the host has been told of.
++    used: u32,
++    told: u32,
++    /// The host asked how much room there is.
++    asked: bool,
++}
++
++/// What happened to the connection.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum Incoming {
++    /// The host accepted it.
++    Open,
++    /// `len` bytes came in receive buffer `slot`, the driver's until [`Vsock::release`].
++    Data { slot: usize, len: usize },
++    /// It is over: the host refused or ended it, or the device started over.
++    Closed,
++}
++
++/// A live socket device with every receive and event buffer posted.
++pub struct Vsock {
++    receive: BufferQueue,
++    transmit: BufferQueue,
++    events: BufferQueue,
++    cid: u64,
++    stream: Option<Stream>,
++    next_port: u32,
++    /// Packets without data that wait for a transmit buffer.
++    control: [Option<Header>; 4],
++}
++
++impl Vsock {
++    /// Negotiate with the device, set up its queues in `mem` and hand it the buffers.
++    ///
++    /// `seed` picks the first port and should differ from boot to boot: the host may still hold
++    /// connections of the guest that had this address before, and refuses their ports.
++    pub fn start(
++        io: &mut impl RegisterIo,
++        mem: &mut impl DmaRegion,
++        seed: u32,
++    ) -> Result<Self, Error> {
++        let identity = MmioIdentity::new(
++            io.read32(mmio::MAGIC_VALUE),
++            io.read32(mmio::VERSION),
++            io.read32(mmio::DEVICE_ID),
++            io.read32(mmio::VENDOR_ID),
++        )
++        .require_modern(ids::SOCKET)?;
++        let negotiated = negotiate(io, identity, |offered| Ok(offered & FEATURE_STREAM))?;
++        let cid = read_cid(io)?;
++        let second = RECEIVE_SHAPE.span()?;
++        let third = second + TRANSMIT_SHAPE.span()?;
++        let receive = BufferQueue::receive(io, mem, negotiated, RECEIVE, 0, RECEIVE_SHAPE)?;
++        let transmit =
++            BufferQueue::transmit(io, mem, negotiated, TRANSMIT, second, TRANSMIT_SHAPE)?;
++        let events = BufferQueue::receive(io, mem, negotiated, EVENTS, third, EVENT_SHAPE)?;
++        start_device(io)?;
++        let mut vsock = Self {
++            receive,
++            transmit,
++            events,
++            cid,
++            stream: None,
++            next_port: usable(seed),
++            control: [None; 4],
++        };
++        while let Some(slot) = vsock.receive.free() {
++            vsock.receive.post(mem, slot, PACKETS);
++        }
++        while let Some(slot) = vsock.events.free() {
++            vsock.events.post(mem, slot, EVENT_LEN);
++        }
++        io.write32(mmio::QUEUE_NOTIFY, u32::from(RECEIVE));
++        io.write32(mmio::QUEUE_NOTIFY, u32::from(EVENTS));
++        Ok(vsock)
++    }
++
++    /// The guest's own address.
++    pub fn cid(&self) -> u64 {
++        self.cid
++    }
++
++    /// Ask the host for a connection to its `port`, ending the one before.
++    pub fn connect(&mut self, io: &mut impl RegisterIo, mem: &mut impl DmaRegion, port: u32) {
++        self.close(io, mem);
++        let stream = Stream {
++            port: self.next_port,
++            host_port: port,
++            open: false,
++            sent: 0,
++            host_room: 0,
++            host_used: 0,
++            used: 0,
++            told: 0,
++            asked: false,
++        };
++        self.next_port = usable(self.next_port.wrapping_add(1));
++        self.queue(packet(self.cid, &stream, op::REQUEST));
++        self.stream = Some(stream);
++        self.flush(io, mem);
++    }
++
++    /// End the connection. Whatever still arrives for it is refused.
++    pub fn close(&mut self, io: &mut impl RegisterIo, mem: &mut impl DmaRegion) {
++        if let Some(stream) = self.stream.take() {
++            let mut last = packet(self.cid, &stream, op::RST);
++            if stream.open {
++                last.op = op::SHUTDOWN;
++                last.flags = SHUTDOWN_BOTH;
++            }
++            self.queue(last);
++            self.flush(io, mem);
++        }
++    }
++
++    /// The next thing that happened; data goes into `out`.
++    pub fn receive(
++        &mut self,
++        io: &mut impl RegisterIo,
++        mem: &mut impl DmaRegion,
++        out: &mut [u8; PAYLOAD],
++    ) -> Result<Option<Incoming>, Error> {
++        // The only event there is: the device started over, maybe with another address, and
++        // every connection is gone.
++        while let Some((slot, _)) = self.events.take(mem)? {
++            self.events.post(mem, slot, EVENT_LEN);
++            io.write32(mmio::QUEUE_NOTIFY, u32::from(EVENTS));
++            self.cid = read_cid(io)?;
++            self.control = [None; 4];
++            if self.stream.take().is_some() {
++                return Ok(Some(Incoming::Closed));
++            }
++        }
++        while let Some((slot, written)) = self.receive.take(mem)? {
++            let at = self.receive.buffer(slot);
++            let mut raw = [0; HEADER_LEN];
++            mem.read(at, &mut raw);
++            let what = written
++                .checked_sub(HEADER_LEN)
++                .and_then(|len| self.accept(&Header::decode(&raw), slot, len));
++            if let Some(Incoming::Data { len, .. }) = what {
++                mem.read(at + HEADER_LEN, &mut out[..len]);
++                return Ok(what);
++            }
++            self.release(io, mem, slot);
++            self.flush(io, mem);
++            if what.is_some() {
++                return Ok(what);
++            }
++        }
++        Ok(None)
++    }
++
++    fn accept(&mut self, header: &Header, slot: usize, len: usize) -> Option<Incoming> {
++        if header.src_cid != HOST_CID || header.dst_cid != self.cid {
++            return None;
++        }
++        let ours = |stream: &&mut Stream| {
++            header.kind == STREAM
++                && header.dst_port == stream.port
++                && header.src_port == stream.host_port
++        };
++        let Some(stream) = self.stream.as_mut().filter(ours) else {
++            self.refuse(header);
++            return None;
++        };
++        stream.host_room = header.room;
++        stream.host_used = header.used;
++        match (header.op, stream.open) {
++            (op::RESPONSE, false) => {
++                stream.open = true;
++                Some(Incoming::Open)
++            }
++            (op::RW, true) if header.len as usize == len => {
++                (len != 0).then_some(Incoming::Data { slot, len })
++            }
++            (op::CREDIT_UPDATE, true) => None,
++            (op::CREDIT_REQUEST, true) => {
++                stream.asked = true;
++                None
++            }
++            // An end, or something that makes no sense here.
++            _ => {
++                self.stream = None;
++                self.refuse(header);
++                Some(Incoming::Closed)
++            }
++        }
++    }
++
++    /// Answer a packet that belongs to no connection, or ends one.
++    fn refuse(&mut self, header: &Header) {
++        if header.op != op::RST {
++            self.queue(Header {
++                src_cid: self.cid,
++                dst_cid: HOST_CID,
++                src_port: header.dst_port,
++                dst_port: header.src_port,
++                kind: header.kind,
++                op: op::RST,
++                ..Header::default()
++            });
++        }
++    }
++
++    /// Count `len` received bytes as used, which lets the host send that many more.
++    pub fn used(&mut self, io: &mut impl RegisterIo, mem: &mut impl DmaRegion, len: usize) {
++        if let Some(stream) = &mut self.stream {
++            stream.used = stream.used.wrapping_add(len as u32);
++        }
++        self.flush(io, mem);
++    }
++
++    /// Return a receive buffer to the device.
++    pub fn release(&mut self, io: &mut impl RegisterIo, mem: &mut impl DmaRegion, slot: usize) {
++        self.receive.post(mem, slot, PACKETS);
++        io.write32(mmio::QUEUE_NOTIFY, u32::from(RECEIVE));
++    }
++
++    /// Take back the transmit buffers the device has finished with, and send what waited for one.
++    pub fn reclaim(
++        &mut self,
++        io: &mut impl RegisterIo,
++        mem: &mut impl DmaRegion,
++    ) -> Result<(), Error> {
++        while self.transmit.take(mem)?.is_some() {}
++        self.flush(io, mem);
++        Ok(())
++    }
++
++    /// Send the start of `bytes` and return how many that is: 0 until the host has accepted the
++    /// connection, and while it has no room or every buffer is with the device.
++    pub fn send(
++        &mut self,
++        io: &mut impl RegisterIo,
++        mem: &mut impl DmaRegion,
++        bytes: &[u8],
++    ) -> usize {
++        let Some(stream) = self.stream.as_mut().filter(|stream| stream.open) else {
++            return 0;
++        };
++        let ahead = stream.sent.wrapping_sub(stream.host_used);
++        let room = stream.host_room.saturating_sub(ahead) as usize;
++        let len = bytes.len().min(PAYLOAD).min(room);
++        let Some(slot) = self.transmit.free().filter(|_| len != 0) else {
++            return 0;
++        };
++        let mut header = packet(self.cid, stream, op::RW);
++        header.len = len as u32;
++        stream.sent = stream.sent.wrapping_add(header.len);
++        stream.told = stream.used;
++        self.put(io, mem, slot, &header, &bytes[..len]);
++        len
++    }
++
++    fn queue(&mut self, header: Header) {
++        // When every place is taken the packet is lost. The other side then finds out by its own
++        // deadline, as it would from a guest that died.
++        if let Some(free) = self.control.iter_mut().find(|place| place.is_none()) {
++            *free = Some(header);
++        }
++    }
++
++    /// Send the packets without data that are due, as far as there are buffers.
++    fn flush(&mut self, io: &mut impl RegisterIo, mem: &mut impl DmaRegion) {
++        while let Some(slot) = self.transmit.free() {
++            let header = if let Some(header) = self.control[0].take() {
++                self.control.rotate_left(1);
++                header
++            } else {
++                let Some(stream) = self.stream.as_mut().filter(|stream| {
++                    let untold = stream.used.wrapping_sub(stream.told);
++                    stream.open && (stream.asked || untold >= RECEIVE_ROOM / 2)
++                }) else {
++                    return;
++                };
++                stream.asked = false;
++                stream.told = stream.used;
++                packet(self.cid, stream, op::CREDIT_UPDATE)
++            };
++            self.put(io, mem, slot, &header, &[]);
++        }
++    }
++
++    fn put(
++        &mut self,
++        io: &mut impl RegisterIo,
++        mem: &mut impl DmaRegion,
++        slot: usize,
++        header: &Header,
++        bytes: &[u8],
++    ) {
++        let at = self.transmit.buffer(slot);
++        mem.write(at, &header.encode());
++        mem.write(at + HEADER_LEN, bytes);
++        self.transmit.post(mem, slot, HEADER_LEN + bytes.len());
++        io.write32(mmio::QUEUE_NOTIFY, u32::from(TRANSMIT));
++    }
++}
++
++/// `port`, or the lowest one if it is reserved.
++fn usable(port: u32) -> u32 {
++    if (FIRST_PORT..u32::MAX).contains(&port) {
++        port
++    } else {
++        FIRST_PORT
++    }
++}
++
++/// A packet of `stream` to the host, with what the guest has room for.
++fn packet(cid: u64, stream: &Stream, op: u16) -> Header {
++    Header {
++        src_cid: cid,
++        dst_cid: HOST_CID,
++        src_port: stream.port,
++        dst_port: stream.host_port,
++        kind: STREAM,
++        op,
++        room: RECEIVE_ROOM,
++        used: stream.used,
++        ..Header::default()
++    }
++}
++
++/// The address the device gives this guest. The first three name no guest, nor does all ones.
++fn read_cid(io: &mut impl RegisterIo) -> Result<u64, Error> {
++    let cid = io.read32(mmio::CONFIG);
++    if io.read32(mmio::CONFIG + 4) != 0 || cid <= HOST_CID as u32 || cid == u32::MAX {
++        return Err(Error::MissingCid);
++    }
++    Ok(cid.into())
++}
++
++#[cfg(test)]
++mod tests {
++    extern crate std;
++    use super::*;
++    use crate::buffers::fake::{Device, Region};
++    use crate::device_features;
++    use std::vec::Vec;
++
++    const PORT: u32 = 4050;
++
++    fn device() -> (Device, Region) {
++        let (mut device, mem) = Device::new(ids::SOCKET, region_len().unwrap());
++        device.config = [3, 0];
++        (device, mem)
++    }
++
++    struct Lab {
++        device: Device,
++        mem: Region,
++        vsock: Vsock,
++        out: [u8; PAYLOAD],
++    }
++
++    impl Lab {
++        fn new() -> Self {
++            let (mut device, mut mem) = device();
++            let vsock = Vsock::start(&mut device, &mut mem, 77_000).unwrap();
++            Self {
++                device,
++                mem,
++                vsock,
++                out: [0; PAYLOAD],
++            }
++        }
++
++        /// A lab with an open connection to a host that has `room`.
++        fn open(room: u32) -> (Self, u32) {
++            let mut lab = Self::new();
++            lab.vsock.connect(&mut lab.device, &mut lab.mem, PORT);
++            let request = lab.sent().unwrap().0;
++            assert_eq!((request.op, request.dst_port), (op::REQUEST, PORT));
++            assert_eq!((request.src_cid, request.dst_cid), (3, 2));
++            assert_eq!((request.kind, request.room), (STREAM, RECEIVE_ROOM));
++            let port = request.src_port;
++            assert_eq!(lab.send(b"early"), 0);
++            assert_eq!(
++                lab.give(host(port, op::RESPONSE, room, 0), b""),
++                Some(Incoming::Open)
++            );
++            (lab, port)
++        }
++
++        fn send(&mut self, bytes: &[u8]) -> usize {
++            self.vsock.send(&mut self.device, &mut self.mem, bytes)
++        }
++
++        fn receive(&mut self) -> Option<Incoming> {
++            self.vsock
++                .receive(&mut self.device, &mut self.mem, &mut self.out)
++                .unwrap()
++        }
++
++        /// Deliver a packet from the host and see what the driver makes of it.
++        fn give(&mut self, mut header: Header, bytes: &[u8]) -> Option<Incoming> {
++            header.len = bytes.len() as u32;
++            self.give_raw(&[&header.encode()[..], bytes].concat())
++        }
++
++        fn give_raw(&mut self, packet: &[u8]) -> Option<Incoming> {
++            assert!(self.device.deliver(packet), "the guest left no buffer");
++            self.receive()
++        }
++
++        /// Take the guest's oldest packet and finish its buffer.
++        fn sent(&mut self) -> Option<(Header, Vec<u8>)> {
++            let (head, bytes) = self.device.sent()?;
++            self.device.complete(1, head, 0);
++            self.vsock.reclaim(&mut self.device, &mut self.mem).unwrap();
++            let (header, body) = bytes.split_at(HEADER_LEN);
++            Some((Header::decode(header.try_into().unwrap()), body.to_vec()))
++        }
++
++        fn use_up(&mut self, slot: usize, len: usize) {
++            self.vsock.release(&mut self.device, &mut self.mem, slot);
++            self.vsock.used(&mut self.device, &mut self.mem, len);
++        }
++    }
++
++    fn host(port: u32, op: u16, room: u32, used: u32) -> Header {
++        Header {
++            src_cid: 2,
++            dst_cid: 3,
++            src_port: PORT,
++            dst_port: port,
++            kind: STREAM,
++            op,
++            room,
++            used,
++            ..Header::default()
++        }
++    }
++
++    #[test]
++    fn header_matches_the_specification() {
++        let header = Header {
++            src_cid: 0x0807_0605_0403_0201,
++            dst_cid: 0x100f_0e0d_0c0b_0a09,
++            src_port: 0x1413_1211,
++            dst_port: 0x1817_1615,
++            len: 0x1c1b_1a19,
++            kind: 0x1e1d,
++            op: 0x201f,
++            flags: 0x2423_2221,
++            room: 0x2827_2625,
++            used: 0x2c2b_2a29,
++        };
++        let raw = header.encode();
++        assert!(raw
++            .iter()
++            .enumerate()
++            .all(|(i, b)| usize::from(*b) == i + 1));
++        assert_eq!(Header::decode(&raw), header);
++    }
++
++    #[test]
++    fn takes_its_address_and_streams_only() {
++        let mut lab = Lab::new();
++        assert_eq!(lab.vsock.cid(), 3);
++        assert_eq!(
++            lab.device.accepted,
++            [
++                FEATURE_STREAM as u32,
++                (device_features::VERSION_1 >> 32) as u32
++            ]
++        );
++        assert_eq!(lab.device.notified, [0, 2]);
++        assert!(lab.sent().is_none(), "nothing is sent unasked");
++    }
++
++    #[test]
++    fn a_device_without_features_still_has_streams() {
++        let (mut device, mut mem) = device();
++        device.offered = device_features::VERSION_1;
++        assert!(Vsock::start(&mut device, &mut mem, 77_000).is_ok());
++        assert_eq!(device.accepted[0], 0);
++    }
++
++    #[test]
++    fn refuses_an_address_no_guest_has() {
++        for config in [[0, 0], [2, 0], [u32::MAX, 0], [3, 1]] {
++            let (mut device, mut mem) = device();
++            device.config = config;
++            assert_eq!(
++                Vsock::start(&mut device, &mut mem, 77_000).err(),
++                Some(Error::MissingCid)
++            );
++        }
++    }
++
++    #[test]
++    fn bytes_cross_both_ways() {
++        let (mut lab, port) = Lab::open(1 << 16);
++        assert_eq!(lab.send(b"to the host"), 11);
++        let (header, body) = lab.sent().unwrap();
++        assert_eq!((header.op, header.len), (op::RW, 11));
++        assert_eq!(body, b"to the host");
++        let Some(Incoming::Data { slot, len }) =
++            lab.give(host(port, op::RW, 1 << 16, 11), b"to the guest")
++        else {
++            panic!("no data");
++        };
++        assert_eq!(&lab.out[..len], b"to the guest");
++        lab.use_up(slot, len);
++        // The next packet says those bytes are used; so few are not worth a packet of their own.
++        assert!(lab.sent().is_none());
++        lab.send(b"x");
++        assert_eq!(lab.sent().unwrap().0.used, 12);
++    }
++
++    #[test]
++    fn the_hosts_room_bounds_what_is_sent() {
++        let (mut lab, port) = Lab::open(3000);
++        let bytes = [7; 4096];
++        assert_eq!(lab.send(&bytes), PAYLOAD);
++        assert_eq!(lab.send(&bytes), 3000 - PAYLOAD);
++        assert_eq!(lab.send(&bytes), 0);
++        assert_eq!(
++            (lab.sent().unwrap().1.len(), lab.sent().unwrap().1.len()),
++            (2048, 952)
++        );
++        assert_eq!(lab.send(&bytes), 0, "a free buffer is not room");
++        assert_eq!(
++            lab.give(host(port, op::CREDIT_UPDATE, 3000, 2048), b""),
++            None
++        );
++        assert_eq!(lab.send(&bytes), PAYLOAD);
++        // A host that shrinks its room below what is on its way gets nothing more.
++        assert_eq!(
++            lab.give(host(port, op::CREDIT_UPDATE, 100, 2048), b""),
++            None
++        );
++        assert_eq!(lab.send(&bytes), 0);
++    }
++
++    #[test]
++    fn counters_may_wrap() {
++        let (mut lab, port) = Lab::open(4096);
++        let stream = lab.vsock.stream.as_mut().unwrap();
++        stream.sent = u32::MAX - 9;
++        stream.used = u32::MAX - 9;
++        stream.told = u32::MAX - 9;
++        assert_eq!(
++            lab.give(host(port, op::CREDIT_UPDATE, 4096, u32::MAX - 9), b""),
++            None
++        );
++        assert_eq!(lab.send(&[1; 2048]), 2048);
++        assert_eq!(
++            lab.give(host(port, op::CREDIT_UPDATE, 4096, 2038), b""),
++            None
++        );
++        assert_eq!(lab.send(&[1; 2048]), 2048);
++        let Some(Incoming::Data { slot, len }) = lab.give(host(port, op::RW, 4096, 2038), &[1; 20])
++        else {
++            panic!("no data");
++        };
++        lab.use_up(slot, len);
++        assert_eq!(lab.vsock.stream.as_ref().unwrap().used, 10);
++    }
++
++    #[test]
++    fn the_host_hears_of_new_room_in_time() {
++        let (mut lab, port) = Lab::open(1 << 16);
++        for round in 1..=12u32 {
++            let Some(Incoming::Data { slot, len }) =
++                lab.give(host(port, op::RW, 1 << 16, 0), &[1; PAYLOAD])
++            else {
++                panic!("no data");
++            };
++            lab.use_up(slot, len);
++            // Half the buffers used up: told once, before the host can run out.
++            let told = lab.sent();
++            assert_eq!(told.is_some(), round % 4 == 0, "round {round}");
++            if let Some((header, _)) = told {
++                assert_eq!(header.op, op::CREDIT_UPDATE);
++                assert_eq!((header.room, header.used), (RECEIVE_ROOM, round * 2048));
++            }
++        }
++        assert_eq!(
++            lab.give(host(port, op::CREDIT_REQUEST, 1 << 16, 0), b""),
++            None
++        );
++        assert_eq!(lab.sent().unwrap().0.op, op::CREDIT_UPDATE);
++        assert!(lab.sent().is_none());
++    }
++
++    #[test]
++    fn held_data_stops_the_host() {
++        let (mut lab, port) = Lab::open(1 << 16);
++        for _ in 0..RECEIVE_BUFFERS {
++            let data = lab.give(host(port, op::RW, 1 << 16, 0), &[1; PAYLOAD]);
++            assert!(matches!(data, Some(Incoming::Data { .. })));
++        }
++        assert!(!lab.device.deliver(&host(port, op::RW, 0, 0).encode()));
++        lab.use_up(0, PAYLOAD);
++        assert!(lab.device.deliver(&host(port, op::RST, 0, 0).encode()));
++        assert_eq!(lab.receive(), Some(Incoming::Closed));
++    }
++
++    #[test]
++    fn the_host_ends_it() {
++        for last in [op::RST, op::SHUTDOWN, op::REQUEST, op::RESPONSE, 0, 99] {
++            let (mut lab, port) = Lab::open(1 << 16);
++            assert_eq!(
++                lab.give(host(port, last, 0, 0), b""),
++                Some(Incoming::Closed)
++            );
++            assert_eq!(lab.send(b"late"), 0);
++            // A reset needs no answer; the host waits for one to anything else.
++            let answer = lab.sent().map(|(header, _)| (header.op, header.src_port));
++            assert_eq!(answer, (last != op::RST).then_some((op::RST, port)));
++        }
++        let mut lab = Lab::new();
++        lab.vsock.connect(&mut lab.device, &mut lab.mem, PORT);
++        let port = lab.sent().unwrap().0.src_port;
++        assert_eq!(
++            lab.give(host(port, op::RST, 0, 0), b""),
++            Some(Incoming::Closed),
++            "nobody listens there"
++        );
++    }
++
++    #[test]
++    fn the_guest_ends_it() {
++        let (mut lab, port) = Lab::open(1 << 16);
++        lab.vsock.close(&mut lab.device, &mut lab.mem);
++        let last = lab.sent().unwrap().0;
++        assert_eq!((last.op, last.flags), (op::SHUTDOWN, SHUTDOWN_BOTH));
++        // What still arrives belongs to nobody.
++        assert_eq!(lab.give(host(port, op::RW, 0, 0), b"late"), None);
++        assert_eq!(lab.sent().unwrap().0.op, op::RST);
++        assert_eq!(lab.give(host(port, op::RST, 0, 0), b""), None);
++        assert!(lab.sent().is_none());
++        // A connection nobody answered yet is taken back, and a new one replaces the old.
++        lab.vsock.connect(&mut lab.device, &mut lab.mem, PORT);
++        assert_eq!(lab.sent().unwrap().0.src_port, port + 1);
++        lab.vsock.connect(&mut lab.device, &mut lab.mem, PORT);
++        let (old, new) = (lab.sent().unwrap().0, lab.sent().unwrap().0);
++        assert_eq!((old.op, old.src_port), (op::RST, port + 1));
++        assert_eq!((new.op, new.src_port), (op::REQUEST, port + 2));
++    }
++
++    #[test]
++    fn ports_start_where_told_and_wrap_past_the_low_ones() {
++        for (seed, ports) in [(77_000, [77_000, 77_001]), (0, [1024, 1025])] {
++            assert_eq!(ports_from(seed), ports);
++        }
++        // All ones is no port either.
++        assert_eq!(ports_from(u32::MAX - 1), [u32::MAX - 1, 1024]);
++        assert_eq!(ports_from(u32::MAX), [1024, 1025]);
++    }
++
++    fn ports_from(seed: u32) -> [u32; 2] {
++        let (mut device, mut mem) = device();
++        let mut vsock = Vsock::start(&mut device, &mut mem, seed).unwrap();
++        [(); 2].map(|()| {
++            vsock.connect(&mut device, &mut mem, PORT);
++            vsock.stream.as_ref().unwrap().port
++        })
++    }
++
++    #[test]
++    fn strangers_are_refused_or_ignored() {
++        let (mut lab, port) = Lab::open(1 << 16);
++        // The host dialing in, another port of the host, another kind of socket.
++        let mut dial = host(port + 9, op::REQUEST, 100, 0);
++        dial.src_port = 99;
++        let mut elsewhere = host(port, op::RW, 100, 0);
++        elsewhere.src_port = 4051;
++        let mut packets = host(port, op::RW, 100, 0);
++        packets.kind = 2;
++        for stranger in [dial, elsewhere, packets] {
++            assert_eq!(lab.give(stranger, b""), None);
++            let answer = lab.sent().unwrap().0;
++            assert_eq!(answer.op, op::RST);
++            assert_eq!(
++                (answer.src_port, answer.dst_port, answer.kind),
++                (stranger.dst_port, stranger.src_port, stranger.kind)
++            );
++        }
++        // Another machine, a packet for one, and half a header.
++        let mut foreign = host(port, op::RST, 0, 0);
++        foreign.src_cid = 9;
++        let mut misdirected = host(port, op::RST, 0, 0);
++        misdirected.dst_cid = 9;
++        assert_eq!(lab.give(foreign, b""), None);
++        assert_eq!(lab.give(misdirected, b""), None);
++        assert_eq!(lab.give_raw(&[0; HEADER_LEN - 1]), None);
++        assert!(lab.sent().is_none());
++        assert_eq!(lab.send(b"still here"), 10);
++    }
++
++    #[test]
++    fn a_length_that_disagrees_ends_it() {
++        let (mut lab, port) = Lab::open(1 << 16);
++        let mut header = host(port, op::RW, 0, 0);
++        header.len = 3;
++        assert_eq!(
++            lab.give_raw(&[&header.encode()[..], b"four"].concat()),
++            Some(Incoming::Closed)
++        );
++    }
++
++    #[test]
++    fn a_device_that_starts_over_takes_the_connection_with_it() {
++        let (mut lab, _) = Lab::open(1 << 16);
++        lab.device.config = [5, 0];
++        lab.device.event(&[0; 4]);
++        assert_eq!(lab.receive(), Some(Incoming::Closed));
++        assert_eq!((lab.receive(), lab.vsock.cid()), (None, 5));
++        for _ in 0..2 * EVENT_BUFFERS {
++            lab.device.event(&[0; 4]);
++            assert_eq!(lab.receive(), None);
++        }
++    }
++
++    #[test]
++    fn packets_without_data_wait_for_a_buffer() {
++        let (mut lab, port) = Lab::open(1 << 16);
++        for _ in 0..TRANSMIT_BUFFERS {
++            assert_eq!(lab.send(b"x"), 1);
++        }
++        assert_eq!(lab.send(b"x"), 0);
++        lab.vsock.close(&mut lab.device, &mut lab.mem);
++        for _ in 0..TRANSMIT_BUFFERS {
++            assert_eq!(lab.sent().unwrap().0.op, op::RW);
++        }
++        let last = lab.sent().unwrap().0;
++        assert_eq!((last.op, last.src_port), (op::SHUTDOWN, port));
++    }
++}
+diff --git a/toolchain/sdk/licenses.py b/toolchain/sdk/licenses.py
+index 6ac1f8b0..55131fdd 100755
+--- a/toolchain/sdk/licenses.py
++++ b/toolchain/sdk/licenses.py
+@@ -159,7 +159,7 @@ FIRST_PARTY = ["kumo", "relibc", "rust-std-deps", "boot-deps"]
+ INITRD = {name: FIRST_PARTY for name in (
+     "bin/sora", "bin/svc-health", "bin/ttyd", "bin/drv-serial", "bin/drv-gpu", "bin/drv-i2c-hid",
+     "bin/drv-xhci", "bin/drv-nvme", "bin/drv-blk", "bin/drv-thermal", "bin/fatfs", "bin/redoxfsd",
+-    "bin/drv-virtio-blk", "bin/drv-virtio-console", "bin/drv-virtio-net", "bin/identityd", "bin/netstack", "bin/netprobe", "bin/actorprobe",
++    "bin/drv-virtio-blk", "bin/drv-virtio-console", "bin/drv-virtio-net", "bin/drv-virtio-vsock", "bin/baton", "bin/identityd", "bin/netstack", "bin/netprobe", "bin/actorprobe",
+     "bin/asidpair", "bin/actorcall", "bin/ax4idle", "bin/persona-linux-shim", "bin/hello",
+     "bin/gfx-client", "bin/gfx-keys", "bin/gfx-hold", "bin/gpu-client", "bin/gpu-contain-server",
+     "bin/gpu-contain-client", "bin/ls", "bin/args", "bin/cat", "bin/wc", "bin/lua-repl", "bin/threads",
+diff --git a/userland/baton/Cargo.toml b/userland/baton/Cargo.toml
+new file mode 100644
+index 00000000..264cc0e9
+--- /dev/null
++++ b/userland/baton/Cargo.toml
+@@ -0,0 +1,23 @@
++[package]
++name = "baton"
++authors.workspace = true
++edition.workspace = true
++license.workspace = true
++version.workspace = true
++
++# The client of Baton, the protocol between KUMO and the host under it. The library is the
++# host-tested codec; the program is the syscall boundary.
++[lib]
++test = true
++doctest = false
++
++[[bin]]
++name = "baton"
++path = "src/main.rs"
++test = false
++bench = false
++doctest = false
++
++[target.'cfg(any(target_arch = "aarch64", target_os = "none"))'.dependencies]
++kumo-rt = { path = "../kumo-rt" }
++kumo-abi.workspace = true
+diff --git a/userland/baton/build.rs b/userland/baton/build.rs
+new file mode 100644
+index 00000000..3c182dfd
+--- /dev/null
++++ b/userland/baton/build.rs
+@@ -0,0 +1,23 @@
++//! AMD64 builds link this program as a fixed-address native KUMO image (PLAN/026 U3a): the x86
++//! user linker script and no PIE, as `hello` and Sora do. arm64 builds are untouched.
++use std::{env, path::PathBuf};
++
++fn main() {
++    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
++    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
++    if target_os == "none" && target_arch == "x86_64" {
++        let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
++        let mut linker = manifest.clone();
++        while !linker.join("kumo-user-x86.ld").exists() {
++            assert!(
++                linker.pop(),
++                "kumo-user-x86.ld not found above {}",
++                manifest.display()
++            );
++        }
++        let linker = linker.join("kumo-user-x86.ld");
++        println!("cargo:rustc-link-arg-bins=-T{}", linker.display());
++        println!("cargo:rustc-link-arg-bins=-no-pie");
++        println!("cargo:rerun-if-changed={}", linker.display());
++    }
++}
+diff --git a/userland/baton/src/lib.rs b/userland/baton/src/lib.rs
+new file mode 100644
+index 00000000..71bb0956
+--- /dev/null
++++ b/userland/baton/src/lib.rs
+@@ -0,0 +1,297 @@
++#![no_std]
++//! Baton v1: how KUMO and the host under it talk about the machine they share. This is the
++//! guest's side of the wire format; Kimbap's `baton/protocol/README.md` specifies it, and
++//! `vectors.txt` is a copy of the vectors there.
++
++pub const VERSION: u16 = 1;
++/// The host's vsock port.
++pub const PORT: u32 = 4050;
++pub const HEADER_LEN: usize = 16;
++pub const FRAME_MAX: usize = 4096;
++pub const BODY_MAX: usize = FRAME_MAX - HEADER_LEN;
++const LENGTH_LEN: usize = 4;
++const REPLY: u16 = 1;
++
++pub mod op {
++    pub const GET_CAPABILITIES: u16 = 1;
++    pub const GET_NETWORK_STATE: u16 = 2;
++    pub const POWER_OFF: u16 = 3;
++    pub const REBOOT: u16 = 4;
++    pub const ECHO: u16 = 5;
++}
++
++pub mod status {
++    pub const OK: u16 = 0;
++    pub const UNSUPPORTED_VERSION: u16 = 1;
++    pub const UNSUPPORTED: u16 = 2;
++    pub const BAD_FRAME: u16 = 3;
++    pub const BAD_REQUEST: u16 = 4;
++    pub const UNAVAILABLE: u16 = 5;
++}
++
++/// The fields of a frame's header after its length.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct Header {
++    pub version: u16,
++    pub op: u16,
++    pub id: u32,
++    pub status: u16,
++    pub flags: u16,
++}
++
++impl Header {
++    pub const fn request(op: u16, id: u32) -> Self {
++        Self {
++            version: VERSION,
++            op,
++            id,
++            status: status::OK,
++            flags: 0,
++        }
++    }
++
++    /// Whether this is a reply this client can read.
++    pub const fn is_reply(&self) -> bool {
++        self.version == VERSION && self.flags == REPLY
++    }
++
++    /// The header of a frame with `body` bytes after it.
++    pub fn encode(&self, body: usize) -> [u8; HEADER_LEN] {
++        let mut out = [0; HEADER_LEN];
++        out[0..4].copy_from_slice(&((HEADER_LEN - LENGTH_LEN + body) as u32).to_le_bytes());
++        out[4..6].copy_from_slice(&self.version.to_le_bytes());
++        out[6..8].copy_from_slice(&self.op.to_le_bytes());
++        out[8..12].copy_from_slice(&self.id.to_le_bytes());
++        out[12..14].copy_from_slice(&self.status.to_le_bytes());
++        out[14..16].copy_from_slice(&self.flags.to_le_bytes());
++        out
++    }
++}
++
++/// The length on the wire is one no frame has.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct BadLength;
++
++/// The frame at the start of `bytes` and how long it is, or `None` while it is not all there.
++pub fn parse(bytes: &[u8]) -> Result<Option<(Header, &[u8], usize)>, BadLength> {
++    let Some(length) = bytes.get(..LENGTH_LEN) else {
++        return Ok(None);
++    };
++    let length = u32::from_le_bytes([length[0], length[1], length[2], length[3]]) as usize;
++    if !(HEADER_LEN - LENGTH_LEN..=FRAME_MAX - LENGTH_LEN).contains(&length) {
++        return Err(BadLength);
++    }
++    let end = LENGTH_LEN + length;
++    let Some(frame) = bytes.get(..end) else {
++        return Ok(None);
++    };
++    let half = |at: usize| u16::from_le_bytes([frame[at], frame[at + 1]]);
++    let header = Header {
++        version: half(4),
++        op: half(6),
++        id: u32::from(half(8)) | u32::from(half(10)) << 16,
++        status: half(12),
++        flags: half(14),
++    };
++    Ok(Some((header, &frame[HEADER_LEN..], end)))
++}
++
++/// What a host offers: the reply to GetCapabilities.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct Capabilities {
++    pub version_min: u16,
++    pub version_max: u16,
++    pub frame_max: u32,
++    pub operations: u64,
++    /// New at every boot of the host.
++    pub boot: [u8; 16],
++}
++
++impl Capabilities {
++    pub fn parse(body: &[u8]) -> Option<Self> {
++        let body: &[u8; 32] = body.try_into().ok()?;
++        let mut operations = [0; 8];
++        operations.copy_from_slice(&body[8..16]);
++        let mut boot = [0; 16];
++        boot.copy_from_slice(&body[16..]);
++        Some(Self {
++            version_min: u16::from_le_bytes([body[0], body[1]]),
++            version_max: u16::from_le_bytes([body[2], body[3]]),
++            frame_max: u32::from_le_bytes([body[4], body[5], body[6], body[7]]),
++            operations: u64::from_le_bytes(operations),
++            boot,
++        })
++    }
++
++    pub const fn offers(&self, op: u16) -> bool {
++        op < 64 && self.operations >> op & 1 != 0
++    }
++}
++
++/// What the host knows of the guest's network: the reply to GetNetworkState. Each flag is a
++/// fact of its own.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct Network {
++    pub flags: u32,
++    pub guest: [u8; 4],
++    pub host: [u8; 4],
++    pub prefix: u8,
++}
++
++pub mod network {
++    /// The guest has a network.
++    pub const PRESENT: u32 = 1 << 0;
++    /// A VMM is attached to it.
++    pub const CARRIER: u32 = 1 << 1;
++    /// The guest took its lease.
++    pub const LEASED: u32 = 1 << 2;
++    /// There is a way out.
++    pub const UPLINK: u32 = 1 << 3;
++    pub const UPLINK_CARRIER: u32 = 1 << 4;
++    /// The uplink's DNS server has answered.
++    pub const RESOLVER: u32 = 1 << 5;
++}
++
++impl Network {
++    pub fn parse(body: &[u8]) -> Option<Self> {
++        let body: &[u8; 16] = body.try_into().ok()?;
++        Some(Self {
++            flags: u32::from_le_bytes([body[0], body[1], body[2], body[3]]),
++            guest: [body[4], body[5], body[6], body[7]],
++            host: [body[8], body[9], body[10], body[11]],
++            prefix: body[12],
++        })
++    }
++
++    pub const fn has(&self, flag: u32) -> bool {
++        self.flags & flag != 0
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    extern crate std;
++    use super::*;
++    use std::string::String;
++    use std::vec::Vec;
++
++    const BOOT: [u8; 16] = *b"0123456789abcdef";
++
++    fn bytes(hex: &str) -> Vec<u8> {
++        let boot: String = BOOT.iter().map(|b| std::format!("{b:02x}")).collect();
++        let hex = hex.replace("{boot}", &boot);
++        (0..hex.len())
++            .step_by(2)
++            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
++            .collect()
++    }
++
++    /// The request and reply of a vector.
++    fn vector(name: &str) -> (Vec<u8>, Vec<u8>) {
++        let line = include_str!("vectors.txt")
++            .lines()
++            .find(|line| line.split(' ').next() == Some(name))
++            .unwrap();
++        let mut parts = line.split(' ').skip(1);
++        (bytes(parts.next().unwrap()), bytes(parts.next().unwrap()))
++    }
++
++    fn frame(header: Header, body: &[u8]) -> Vec<u8> {
++        [&header.encode(body.len())[..], body].concat()
++    }
++
++    /// The parsed reply of a vector.
++    fn reply(name: &str) -> (Header, Vec<u8>) {
++        let raw = vector(name).1;
++        let (header, body, len) = parse(&raw).unwrap().unwrap();
++        assert_eq!(len, raw.len());
++        assert!(header.is_reply());
++        (header, body.to_vec())
++    }
++
++    #[test]
++    fn requests_match_the_vectors() {
++        for (name, op, id, body) in [
++            ("capabilities", op::GET_CAPABILITIES, 7, &b""[..]),
++            ("network", op::GET_NETWORK_STATE, 8, b""),
++            ("echo", op::ECHO, 9, b"KUMO"),
++            ("echo-empty", op::ECHO, 10, b""),
++            ("power-off", op::POWER_OFF, 11, b""),
++            ("reboot", op::REBOOT, 12, b""),
++        ] {
++            assert_eq!(
++                frame(Header::request(op, id), body),
++                vector(name).0,
++                "{name}"
++            );
++        }
++        let later = Header {
++            version: 2,
++            ..Header::request(op::GET_CAPABILITIES, 14)
++        };
++        assert_eq!(frame(later, b"new"), vector("later-version").0);
++    }
++
++    #[test]
++    fn replies_match_the_vectors() {
++        let (header, body) = reply("capabilities");
++        assert_eq!((header.op, header.id), (op::GET_CAPABILITIES, 7));
++        let caps = Capabilities::parse(&body).unwrap();
++        assert_eq!((caps.version_min, caps.version_max), (1, 1));
++        assert_eq!((caps.frame_max, caps.boot), (4096, BOOT));
++        let offered: Vec<u16> = (0..=u16::MAX).filter(|op| caps.offers(*op)).collect();
++        assert_eq!(
++            offered,
++            [op::GET_CAPABILITIES, op::GET_NETWORK_STATE, op::ECHO]
++        );
++
++        let network = Network::parse(&reply("network").1).unwrap();
++        assert_eq!(network.flags, 0x3f);
++        assert!(network.has(network::PRESENT) && network.has(network::RESOLVER));
++        assert_eq!(
++            (network.guest, network.host),
++            ([10, 77, 0, 2], [10, 77, 0, 1])
++        );
++        assert_eq!(network.prefix, 24);
++
++        for (name, status) in [
++            ("power-off", status::UNSUPPORTED),
++            ("reboot", status::UNSUPPORTED),
++            ("unknown-opcode", status::UNSUPPORTED),
++            ("later-version", status::UNSUPPORTED_VERSION),
++            ("unwanted-body", status::BAD_REQUEST),
++            ("oversized", status::BAD_FRAME),
++        ] {
++            assert_eq!(reply(name).0.status, status, "{name}");
++        }
++    }
++
++    #[test]
++    fn a_frame_is_taken_once_it_is_whole() {
++        let mut raw = vector("echo").1;
++        let whole = raw.len();
++        raw.extend(vector("network").1);
++        for end in 0..whole {
++            assert_eq!(parse(&raw[..end]), Ok(None));
++        }
++        let (header, body, len) = parse(&raw).unwrap().unwrap();
++        assert_eq!((header.id, body, len), (9, &b"KUMO"[..], whole));
++        assert_eq!(parse(&raw[whole..]).unwrap().unwrap().0.id, 8);
++    }
++
++    #[test]
++    fn only_lengths_a_frame_can_have() {
++        assert_eq!(parse(&vector("oversized").0), Err(BadLength));
++        assert_eq!(parse(&vector("undersized").0), Err(BadLength));
++        assert_eq!(parse(&u32::MAX.to_le_bytes()), Err(BadLength));
++        let longest = frame(Header::request(op::ECHO, 1), &[7; BODY_MAX]);
++        assert_eq!(longest.len(), FRAME_MAX);
++        assert_eq!(parse(&longest).unwrap().unwrap().2, FRAME_MAX);
++    }
++
++    #[test]
++    fn bodies_of_another_size_are_refused() {
++        assert_eq!(Capabilities::parse(&[0; 31]), None);
++        assert_eq!(Network::parse(&[0; 17]), None);
++    }
++}
+diff --git a/userland/baton/src/main.rs b/userland/baton/src/main.rs
+new file mode 100644
+index 00000000..81069a6e
+--- /dev/null
++++ b/userland/baton/src/main.rs
+@@ -0,0 +1,395 @@
++#![no_std]
++#![no_main]
++//! `baton caps|net|check`: ask the host under KUMO about itself and about this guest's network.
++//!
++//! Sora's `baton` word starts this program with one capability, a channel that carries the bytes
++//! of one connection to the host's Baton service. The program can neither choose where that
++//! connection goes nor open another. Started any other way, it has none.
++//!
++//! `check` also sends what the host must refuse, and 1 MiB of echoes that must come back exactly.
++
++use baton::{network, op, parse, status, Capabilities, Header, Network};
++use baton::{BODY_MAX, FRAME_MAX, HEADER_LEN, VERSION};
++use core::fmt::Write;
++use kumo_abi::{unpack_argv, Handle};
++use kumo_rt::{
++    channel_try_read_with_handle, channel_write, clock_get, debug_write, handle_close, port_bind,
++    port_create, port_unbind, port_wait, process_exit, startup, timer_create, vmo_read,
++};
++
++kumo_rt::entry!(main);
++
++/// How long the host has for each request.
++const DEADLINE_NS: u64 = 5_000_000_000;
++/// The driver passes on at most this much in one message, and takes no more.
++const CHUNK: usize = 2048;
++const ECHOES: u32 = 257;
++
++/// One line of output.
++struct Line {
++    bytes: [u8; 160],
++    len: usize,
++}
++
++impl Write for Line {
++    fn write_str(&mut self, text: &str) -> core::fmt::Result {
++        let take = text.len().min(self.bytes.len() - 1 - self.len);
++        self.bytes[self.len..self.len + take].copy_from_slice(&text.as_bytes()[..take]);
++        self.len += take;
++        Ok(())
++    }
++}
++
++struct Out(Option<Handle>);
++
++impl Out {
++    fn line(&self, text: core::fmt::Arguments<'_>) {
++        let mut line = Line {
++            bytes: [0; 160],
++            len: 0,
++        };
++        let _ = line.write_str("baton: ");
++        let _ = line.write_fmt(text);
++        line.bytes[line.len] = b'\n';
++        let (ptr, len) = (line.bytes.as_ptr(), line.len + 1);
++        match self.0 {
++            Some(out) => {
++                let _ = channel_write(out, ptr, len);
++            }
++            None => {
++                debug_write(ptr, len);
++            }
++        }
++    }
++}
++
++/// Why there is no reply.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum Lost {
++    /// The connection could not be made, or the host ended it.
++    Closed,
++    TimedOut,
++    /// The host sent something that is not a reply to the request.
++    Garbled,
++}
++
++/// The connection to the host, and what of its bytes is still unread.
++struct Link {
++    channel: Handle,
++    port: Handle,
++    held: &'static mut [u8; FRAME_MAX + CHUNK],
++    len: usize,
++    next_id: u32,
++}
++
++impl Link {
++    fn send(&self, bytes: &[u8]) -> Result<(), Lost> {
++        for piece in bytes.chunks(CHUNK) {
++            if channel_write(self.channel, piece.as_ptr(), piece.len()) != 0 {
++                return Err(Lost::Closed);
++            }
++        }
++        Ok(())
++    }
++
++    fn request(&mut self, op: u16, body: &[u8]) -> Result<Header, Lost> {
++        let header = Header::request(op, self.next_id);
++        self.next_id += 1;
++        self.send_frame(&header, body)?;
++        Ok(header)
++    }
++
++    fn send_frame(&self, header: &Header, body: &[u8]) -> Result<(), Lost> {
++        self.send(&header.encode(body.len()))?;
++        self.send(body)
++    }
++
++    /// Wait for the next frame, which stays in `held` until [`Self::done`].
++    fn frame(&mut self) -> Result<(Header, usize), Lost> {
++        let deadline = clock_get() + DEADLINE_NS;
++        loop {
++            match parse(&self.held[..self.len]) {
++                Ok(Some((header, _, len))) => return Ok((header, len)),
++                Ok(None) => {}
++                Err(_) => return Err(Lost::Garbled),
++            }
++            let room = &mut self.held[self.len..];
++            match channel_try_read_with_handle(self.channel, room.as_mut_ptr(), room.len()) {
++                Some((0, _)) => return Err(Lost::Closed),
++                Some((n, extra)) => {
++                    if extra != 0 && extra != u64::MAX {
++                        let _ = handle_close(Handle(extra as u32));
++                    }
++                    if n > room.len() {
++                        return Err(Lost::Closed);
++                    }
++                    self.len += n;
++                }
++                None => self.wait(deadline)?,
++            }
++        }
++    }
++
++    /// Wait for a message on the channel until `deadline`.
++    fn wait(&self, deadline: u64) -> Result<(), Lost> {
++        let left = deadline.saturating_sub(clock_get());
++        let timer = timer_create(left.max(1));
++        if left == 0 || timer == 0 || timer == u64::MAX {
++            return Err(Lost::TimedOut);
++        }
++        let timer = Handle(timer as u32);
++        if port_bind(self.port, timer) == 0 {
++            port_wait(self.port);
++            let _ = port_unbind(self.port, timer);
++        }
++        let _ = handle_close(timer);
++        Ok(())
++    }
++
++    fn body(&self, len: usize) -> &[u8] {
++        &self.held[HEADER_LEN..len]
++    }
++
++    /// Drop the frame of `len` bytes that was read last.
++    fn done(&mut self, len: usize) {
++        self.held.copy_within(len..self.len, 0);
++        self.len -= len;
++    }
++
++    /// The reply to `request`: its status, and its length for [`Self::body`].
++    fn reply(&mut self, request: &Header) -> Result<(u16, usize), Lost> {
++        let (header, len) = self.frame()?;
++        if header.is_reply() && (header.op, header.id) == (request.op, request.id) {
++            Ok((header.status, len))
++        } else {
++            Err(Lost::Garbled)
++        }
++    }
++
++    /// Send a request and return its reply's status, with the body run through `read`.
++    fn ask<T>(
++        &mut self,
++        op: u16,
++        body: &[u8],
++        read: impl FnOnce(&[u8]) -> T,
++    ) -> Result<(u16, T), Lost> {
++        let request = self.request(op, body)?;
++        let (status, len) = self.reply(&request)?;
++        let value = read(self.body(len));
++        self.done(len);
++        Ok((status, value))
++    }
++}
++
++fn capabilities(link: &mut Link, out: &Out) -> Result<Option<Capabilities>, Lost> {
++    let (status, caps) = link.ask(op::GET_CAPABILITIES, &[], Capabilities::parse)?;
++    let Some(caps) = caps.filter(|_| status == status::OK) else {
++        out.line(format_args!("capabilities refused, status {status}"));
++        return Ok(None);
++    };
++    out.line(format_args!(
++        "host speaks v{} to v{}, frames up to {} B, operations {:#x}",
++        caps.version_min, caps.version_max, caps.frame_max, caps.operations
++    ));
++    // As the host writes it: 8-4-4-4-12 digits.
++    let part = |from: usize, to: usize| {
++        caps.boot[from..to]
++            .iter()
++            .fold(0u64, |all, byte| all << 8 | u64::from(*byte))
++    };
++    out.line(format_args!(
++        "host boot {:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
++        part(0, 4),
++        part(4, 6),
++        part(6, 8),
++        part(8, 10),
++        part(10, 16)
++    ));
++    Ok(Some(caps))
++}
++
++fn network_state(link: &mut Link, out: &Out) -> Result<bool, Lost> {
++    let (status, network) = link.ask(op::GET_NETWORK_STATE, &[], Network::parse)?;
++    if status == status::UNAVAILABLE {
++        out.line(format_args!("network state unavailable"));
++        return Ok(true);
++    }
++    let Some(net) = network.filter(|_| status == status::OK) else {
++        out.line(format_args!("network state refused, status {status}"));
++        return Ok(false);
++    };
++    if !net.has(network::PRESENT) {
++        out.line(format_args!("network none"));
++        return Ok(true);
++    }
++    let on = |flag: u32| if net.has(flag) { "yes" } else { "no" };
++    let ([a, b, c, d], [e, f, g, h]) = (net.guest, net.host);
++    out.line(format_args!(
++        "network {a}.{b}.{c}.{d}/{} host {e}.{f}.{g}.{h} carrier={} leased={}",
++        net.prefix,
++        on(network::CARRIER),
++        on(network::LEASED)
++    ));
++    out.line(format_args!(
++        "uplink={} carrier={} resolver-answered={}",
++        on(network::UPLINK),
++        on(network::UPLINK_CARRIER),
++        on(network::RESOLVER)
++    ));
++    Ok(true)
++}
++
++/// Byte `at` of echo `round`: no two rounds and no two places alike for long.
++fn pattern(round: u32, at: usize) -> u8 {
++    (round.wrapping_mul(31) as usize + at * 13 + (at >> 8)) as u8
++}
++
++fn check(link: &mut Link, out: &Out) -> Result<bool, Lost> {
++    let mut good = true;
++    let mut expect = |what: &str, ok: bool| {
++        out.line(format_args!("{} {what}", if ok { "ok  " } else { "FAIL" }));
++        good &= ok;
++    };
++    let Some(caps) = capabilities(link, out)? else {
++        return Ok(false);
++    };
++    expect(
++        "the host speaks this version",
++        (caps.version_min..=caps.version_max).contains(&VERSION),
++    );
++    expect("network state answered", network_state(link, out)?);
++
++    // What the host does not offer it must refuse, and nothing else may happen. An operation it
++    // does offer is not tried: it would act.
++    for (name, code) in [
++        ("power-off not offered, refused", op::POWER_OFF),
++        ("reboot not offered, refused", op::REBOOT),
++        ("unknown operation refused", 999),
++    ] {
++        if !caps.offers(code) {
++            expect(name, link.ask(code, &[], |_| ())?.0 == status::UNSUPPORTED);
++        }
++    }
++    let later = Header {
++        version: VERSION + 1,
++        ..Header::request(op::GET_CAPABILITIES, 70)
++    };
++    link.send_frame(&later, b"new")?;
++    let (code, len) = link.reply(&later)?;
++    let range = [
++        caps.version_min.to_le_bytes(),
++        caps.version_max.to_le_bytes(),
++    ];
++    let told = link.body(len) == range.as_flattened();
++    link.done(len);
++    expect(
++        "later version refused, and told which is spoken",
++        code == status::UNSUPPORTED_VERSION && told,
++    );
++    expect(
++        "unwanted body refused",
++        link.ask(op::GET_CAPABILITIES, b"x", |_| ())?.0 == status::BAD_REQUEST,
++    );
++
++    // Two requests in one go, under one ID: each is answered, in order.
++    let twice = Header::request(op::ECHO, 71);
++    link.send_frame(&twice, b"first")?;
++    link.send_frame(&twice, b"second")?;
++    let mut in_order = true;
++    for wanted in [&b"first"[..], b"second"] {
++        let (code, len) = link.reply(&twice)?;
++        in_order &= code == status::OK && link.body(len) == wanted;
++        link.done(len);
++    }
++    expect("a repeated ID is answered again, in order", in_order);
++
++    // SAFETY: this program has one thread, and nothing else names this buffer.
++    let body = unsafe { &mut *core::ptr::addr_of_mut!(BODY) };
++    let begin = clock_get();
++    let mut exact = true;
++    for round in 0..ECHOES {
++        for (at, byte) in body.iter_mut().enumerate() {
++            *byte = pattern(round, at);
++        }
++        let (code, same) = link.ask(op::ECHO, body, |reply| reply == &body[..])?;
++        exact &= code == status::OK && same;
++    }
++    let (bytes, ms) = (
++        ECHOES as usize * BODY_MAX,
++        (clock_get() - begin) / 1_000_000,
++    );
++    out.line(format_args!("{bytes} bytes echoed in {ms} ms"));
++    expect("1 MiB echoed exactly", exact);
++
++    // Last: after a length nobody can send, the next frame cannot be found, so the host hangs up.
++    let mut wrong = Header::request(op::ECHO, 72).encode(0);
++    wrong[..4].copy_from_slice(&(FRAME_MAX as u32).to_le_bytes());
++    link.send(&wrong)?;
++    let (header, len) = link.frame()?;
++    link.done(len);
++    expect(
++        "oversized frame refused",
++        header.is_reply() && (header.status, header.op, header.id) == (status::BAD_FRAME, 0, 0),
++    );
++    expect(
++        "and the connection closed",
++        link.frame() == Err(Lost::Closed),
++    );
++    Ok(good)
++}
++
++static mut HELD: [u8; FRAME_MAX + CHUNK] = [0; FRAME_MAX + CHUNK];
++static mut BODY: [u8; BODY_MAX] = [0; BODY_MAX];
++
++#[no_mangle]
++extern "C" fn main(bootstrap: u64) -> ! {
++    let startup = startup(Handle(bootstrap as u32));
++    let out = Out(startup.stdout);
++    let mut packed = [0u8; 256];
++    let read = startup
++        .argv
++        .is_some_and(|argv| vmo_read(argv, 0, packed.as_mut_ptr(), packed.len()) == 0);
++    let mut args = unpack_argv(if read { &packed[..] } else { &[] }).skip(1);
++    let (mode, rest) = (args.next().unwrap_or(b"caps"), args.next());
++    if !matches!(mode, b"caps" | b"net" | b"check") || rest.is_some() {
++        out.line(format_args!("usage: baton [caps|net|check]"));
++        process_exit(2);
++    }
++    let Some(channel) = startup.cap0 else {
++        out.line(format_args!("no channel to the host (use Sora's `baton`)"));
++        process_exit(2);
++    };
++    let port = port_create();
++    if port == 0 || port == u64::MAX || port_bind(Handle(port as u32), channel) != 0 {
++        out.line(format_args!("cannot wait for the host"));
++        process_exit(1);
++    }
++    let mut link = Link {
++        channel,
++        port: Handle(port as u32),
++        // SAFETY: this program has one thread, and this is the only use of the buffer.
++        held: unsafe { &mut *core::ptr::addr_of_mut!(HELD) },
++        len: 0,
++        next_id: 1,
++    };
++    let result = match mode {
++        b"net" => network_state(&mut link, &out),
++        b"check" => check(&mut link, &out),
++        _ => capabilities(&mut link, &out).map(|caps| caps.is_some()),
++    };
++    let good = result == Ok(true);
++    if let Err(lost) = result {
++        out.line(format_args!(
++            "{}",
++            match lost {
++                Lost::Closed => "the host closed the connection",
++                Lost::TimedOut => "no answer within 5 s",
++                Lost::Garbled => "the host's answer makes no sense",
++            }
++        ));
++    }
++    if mode == b"check" {
++        out.line(format_args!("check {}", if good { "PASS" } else { "FAIL" }));
++    }
++    process_exit(u64::from(!good))
++}
+diff --git a/userland/baton/src/vectors.txt b/userland/baton/src/vectors.txt
+new file mode 100644
+index 00000000..6fff4115
+--- /dev/null
++++ b/userland/baton/src/vectors.txt
+@@ -0,0 +1,16 @@
++# name request reply; see README.md
++state 3f0000000a4d00020a4d000118000000
++capabilities 0c000000010001000700000000000000 2c00000001000100070000000000010001000100001000002600000000000000{boot}
++network 0c000000010002000800000000000000 1c0000000100020008000000000001003f0000000a4d00020a4d000118000000
++echo 100000000100050009000000000000004b554d4f 100000000100050009000000000001004b554d4f
++echo-empty 0c000000010005000a00000000000000 0c000000010005000a00000000000100
++power-off 0c000000010003000b00000000000000 0c000000010003000b00000002000100
++reboot 0c000000010004000c00000000000000 0c000000010004000c00000002000100
++unknown-opcode 0d0000000100e7030d0000000000000078 0c0000000100e7030d00000002000100
++later-version 0f000000020001000e000000000000006e6577 10000000010001000e0000000100010001000100
++version-zero 0c000000000001000f00000000000000 10000000010001000f0000000100010001000100
++unwanted-body 0d00000001000100100000000000000000 0c000000010001001000000004000100
++reply-as-request 0c000000010001001100000000000100 0c000000010001001100000004000100
++status-in-request 0c000000010001001200000001000000 0c000000010001001200000004000100
++oversized fd0f0000010005001300000000000000 0c000000010000000000000003000100
++undersized 0b000000010005001400000000000000 0c000000010000000000000003000100
+diff --git a/userland/servers/drv-virtio-vsock/Cargo.toml b/userland/servers/drv-virtio-vsock/Cargo.toml
+new file mode 100644
+index 00000000..8b82a53e
+--- /dev/null
++++ b/userland/servers/drv-virtio-vsock/Cargo.toml
+@@ -0,0 +1,23 @@
++[package]
++name = "drv-virtio-vsock"
++authors.workspace = true
++edition.workspace = true
++license.workspace = true
++version.workspace = true
++
++# The virtio socket device. The queue and stream logic lives (and is host-tested) in
++# kumo-virtio::vsock; this binary is the syscall boundary.
++[[bin]]
++name = "drv-virtio-vsock"
++path = "src/main.rs"
++test = false
++bench = false
++doctest = false
++
++[dependencies]
++baton = { path = "../../baton" }
++kumo-virtio = { path = "../../../lib/kumo-virtio" }
++
++[target.'cfg(any(target_arch = "aarch64", target_os = "none"))'.dependencies]
++kumo-rt = { path = "../../kumo-rt" }
++kumo-abi = { path = "../../../lib/kumo-abi" }
+diff --git a/userland/servers/drv-virtio-vsock/build.rs b/userland/servers/drv-virtio-vsock/build.rs
+new file mode 100644
+index 00000000..3c182dfd
+--- /dev/null
++++ b/userland/servers/drv-virtio-vsock/build.rs
+@@ -0,0 +1,23 @@
++//! AMD64 builds link this program as a fixed-address native KUMO image (PLAN/026 U3a): the x86
++//! user linker script and no PIE, as `hello` and Sora do. arm64 builds are untouched.
++use std::{env, path::PathBuf};
++
++fn main() {
++    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
++    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
++    if target_os == "none" && target_arch == "x86_64" {
++        let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
++        let mut linker = manifest.clone();
++        while !linker.join("kumo-user-x86.ld").exists() {
++            assert!(
++                linker.pop(),
++                "kumo-user-x86.ld not found above {}",
++                manifest.display()
++            );
++        }
++        let linker = linker.join("kumo-user-x86.ld");
++        println!("cargo:rustc-link-arg-bins=-T{}", linker.display());
++        println!("cargo:rustc-link-arg-bins=-no-pie");
++        println!("cargo:rerun-if-changed={}", linker.display());
++    }
++}
+diff --git a/userland/servers/drv-virtio-vsock/src/main.rs b/userland/servers/drv-virtio-vsock/src/main.rs
+new file mode 100644
+index 00000000..c2a23d48
+--- /dev/null
++++ b/userland/servers/drv-virtio-vsock/src/main.rs
+@@ -0,0 +1,267 @@
++#![no_std]
++#![no_main]
++//! `drv-virtio-vsock`: carries one stream of bytes at a time between a program in KUMO and the
++//! host's Baton service, over a virtio PCI socket device.
++//!
++//! The bootstrap channel first delivers one [`kumo_virtio::pci::Bootstrap`] frame with a Resource
++//! bounded to the device's register pages and one interrupt vector. After that it is Sora's admin
++//! channel: each `S` message carries the driver's end of a channel for one program. The driver
++//! opens a fresh connection for it, ending the one before, and each side closing ends the other.
++//! Where connections go is fixed here, so holding such a channel means talking to Baton and
++//! nothing else.
++//!
++//! Neither side can make the other's data pile up here. Bytes the program has no room for stay in
++//! the receive buffers they arrived in, and bytes the host has no room for stay in the channel.
++
++use kumo_abi::{Errno, Handle, VmarFlags};
++use kumo_rt::{
++    channel_read_with_handle, channel_try_read_with_handle, channel_try_write, clock_get,
++    handle_close, handle_koid, interrupt_complete, interrupt_create, interrupt_wait, port_bind,
++    port_create, port_unbind, port_wait, resource_mint_mmio, timer_create, vmar_map,
++    vmo_create_contiguous,
++};
++use kumo_virtio::blk::acknowledge_interrupt;
++use kumo_virtio::ids;
++use kumo_virtio::mapped::{Dma, PciWindow};
++use kumo_virtio::pci::{Bootstrap, PciTransport};
++use kumo_virtio::vsock::{region_len, Incoming, Vsock, PAYLOAD};
++
++kumo_rt::entry!(main);
++
++const REGISTERS_VA: u64 = kumo_rt::USER_WINDOW_BASE + 0x0000_0000_1100_0000;
++const DMA_VA: u64 = kumo_rt::USER_WINDOW_BASE + 0x0000_0000_1200_0000;
++/// The admin message that carries a program's channel.
++const STREAM_TAG: u8 = b'S';
++/// How soon to offer a program its data again after its channel was full. Nothing signals that a
++/// reader made room.
++const RETRY_NS: u64 = 10_000_000;
++
++fn fail(message: &[u8]) -> ! {
++    let _ = kumo_rt::log_write(kumo_abi::sys::log_level::ERR, message);
++    kumo_rt::process_exit(1)
++}
++
++fn note(message: &[u8]) {
++    let _ = kumo_rt::log_write(kumo_abi::sys::log_level::INFO, message);
++}
++
++fn valid(raw: u64) -> Option<Handle> {
++    (raw != 0 && raw != u64::MAX).then_some(Handle(raw as u32))
++}
++
++fn map(vmo: Handle, va: u64, len: u64, flags: VmarFlags) -> bool {
++    vmar_map(
++        Handle(0),
++        vmo,
++        0,
++        va,
++        len,
++        (VmarFlags::READ | VmarFlags::WRITE | flags).0,
++    ) == 0
++}
++
++/// A one-shot timer bound to `port`, and its identity there.
++fn arm_retry(port: Handle) -> Option<(Handle, u64)> {
++    let timer = valid(timer_create(RETRY_NS))?;
++    if port_bind(port, timer) != 0 {
++        let _ = handle_close(timer);
++        return None;
++    }
++    Some((timer, handle_koid(timer)))
++}
++
++/// One program's channel, bound to the port.
++struct Client {
++    channel: Handle,
++    port: Handle,
++}
++
++impl Client {
++    fn new(port: Handle, channel: Handle) -> Option<Self> {
++        if port_bind(port, channel) != 0 {
++            let _ = handle_close(channel);
++            return None;
++        }
++        Some(Self { channel, port })
++    }
++}
++
++impl Drop for Client {
++    fn drop(&mut self) {
++        let _ = port_unbind(self.port, self.channel);
++        let _ = handle_close(self.channel);
++    }
++}
++
++/// The newest channel Sora has sent, or `None` when there is none waiting. The flag says whether
++/// Sora is still there.
++fn take_grant(admin: Handle) -> (Option<Handle>, bool) {
++    let mut newest = None;
++    loop {
++        let mut tag = [0u8; 1];
++        let Some((n, raw)) = channel_try_read_with_handle(admin, tag.as_mut_ptr(), tag.len())
++        else {
++            return (newest, true);
++        };
++        if n == 0 {
++            return (newest, false);
++        }
++        let Some(channel) = valid(raw) else { continue };
++        let unused = if n == 1 && tag[0] == STREAM_TAG {
++            newest.replace(channel)
++        } else {
++            Some(channel)
++        };
++        if let Some(unused) = unused {
++            let _ = handle_close(unused);
++        }
++    }
++}
++
++#[no_mangle]
++extern "C" fn main(_arg0: u64, bootstrap: u64) -> ! {
++    let admin = Handle(bootstrap as u32);
++    let mut frame = [0u8; Bootstrap::LEN];
++    let (n, raw) = channel_read_with_handle(admin, frame.as_mut_ptr(), frame.len());
++    let (Some(resource), Some(boot)) = (valid(raw), frame.get(..n).and_then(Bootstrap::decode))
++    else {
++        fail(b"drv-virtio-vsock: bad bootstrap\n");
++    };
++    let window = u64::from(boot.layout.len);
++    let Some(irq) = valid(interrupt_create(resource, boot.irq)) else {
++        fail(b"drv-virtio-vsock: interrupt create failed\n");
++    };
++    if !valid(resource_mint_mmio(resource, boot.layout.base, window))
++        .is_some_and(|registers| map(registers, REGISTERS_VA, window, VmarFlags::DEVICE))
++    {
++        fail(b"drv-virtio-vsock: register map failed\n");
++    }
++    let Ok(len) = region_len() else {
++        fail(b"drv-virtio-vsock: bad region layout\n");
++    };
++    let (dma, phys) = vmo_create_contiguous(len as u64);
++    if !valid(dma).is_some_and(|dma| map(dma, DMA_VA, len as u64, VmarFlags(0))) {
++        fail(b"drv-virtio-vsock: no DMA memory\n");
++    }
++    // SAFETY: both ranges were just mapped, for this process's whole life, and are used only
++    // through these two values; `decode` checked the layout against the window.
++    let (registers, mut mem) =
++        unsafe { (PciWindow::new(REGISTERS_VA), Dma::new(DMA_VA, phys, len)) };
++    let mut io = PciTransport::new(registers, boot.layout, ids::SOCKET);
++
++    let Some(port) = valid(port_create()) else {
++        fail(b"drv-virtio-vsock: port create failed\n");
++    };
++    let irq_koid = handle_koid(irq);
++    if port_bind(port, irq) != 0 || port_bind(port, admin) != 0 {
++        fail(b"drv-virtio-vsock: port bind failed\n");
++    }
++    let Ok(mut vsock) = Vsock::start(&mut io, &mut mem, clock_get() as u32) else {
++        fail(b"drv-virtio-vsock: device refused\n");
++    };
++    note(b"drv-virtio-vsock: online\n");
++
++    let mut admin_open = true;
++    let mut client: Option<Client> = None;
++    let mut input = [0u8; PAYLOAD];
++    // Data from the host the client had no room for: its buffer and length.
++    let mut held: Option<(usize, usize)> = None;
++    let mut retry: Option<(Handle, u64)> = None;
++    // The client's last message, and what of it is still to be sent.
++    let mut output = [0u8; PAYLOAD];
++    let (mut at, mut end) = (0, 0);
++    loop {
++        if admin_open {
++            let (grant, open) = take_grant(admin);
++            if let Some(channel) = grant {
++                drop(client.take());
++                (at, end) = (0, 0);
++                if let Some((slot, _)) = held.take() {
++                    vsock.release(&mut io, &mut mem, slot);
++                }
++                client = Client::new(port, channel);
++                if client.is_some() {
++                    vsock.connect(&mut io, &mut mem, baton::PORT);
++                } else {
++                    vsock.close(&mut io, &mut mem);
++                }
++            }
++            if !open {
++                admin_open = false;
++                let _ = port_unbind(port, admin);
++                let _ = handle_close(admin);
++            }
++        }
++
++        // The host's bytes, to the client.
++        loop {
++            if held.is_none() {
++                held = match vsock.receive(&mut io, &mut mem, &mut input) {
++                    Ok(Some(Incoming::Data { slot, len })) => Some((slot, len)),
++                    Ok(Some(Incoming::Open)) => continue,
++                    Ok(Some(Incoming::Closed)) => {
++                        // The client still reads what is in its channel, and then sees the end.
++                        client = None;
++                        continue;
++                    }
++                    Ok(None) => break,
++                    Err(_) => fail(b"drv-virtio-vsock: device broke the rules\n"),
++                };
++            }
++            let Some((slot, len)) = held else { break };
++            if let Some(open) = &client {
++                let status = channel_try_write(open.channel, &input[..len]);
++                if status == Errno::ShouldWait.status() {
++                    retry = retry.or_else(|| arm_retry(port));
++                    break;
++                }
++                if status != 0 {
++                    client = None;
++                    vsock.close(&mut io, &mut mem);
++                }
++            }
++            vsock.release(&mut io, &mut mem, slot);
++            vsock.used(&mut io, &mut mem, len);
++            held = None;
++        }
++
++        // The client's bytes, to the host.
++        if vsock.reclaim(&mut io, &mut mem).is_err() {
++            fail(b"drv-virtio-vsock: device broke the rules\n");
++        }
++        while let Some(open) = &client {
++            if at == end {
++                let Some((n, extra)) =
++                    channel_try_read_with_handle(open.channel, output.as_mut_ptr(), output.len())
++                else {
++                    break;
++                };
++                if let Some(extra) = valid(extra) {
++                    let _ = handle_close(extra);
++                }
++                if n == 0 || n > output.len() {
++                    client = None;
++                    vsock.close(&mut io, &mut mem);
++                    break;
++                }
++                (at, end) = (0, n);
++            }
++            let sent = vsock.send(&mut io, &mut mem, &output[at..end]);
++            if sent == 0 {
++                break;
++            }
++            at += sent;
++        }
++
++        let source = port_wait(port);
++        if source == irq_koid {
++            // Unmask before looking at the queues, so a completion in between interrupts again.
++            interrupt_wait(irq);
++            acknowledge_interrupt(&mut io);
++            interrupt_complete(irq);
++        } else if let Some((timer, _)) = retry.take_if(|(_, koid)| *koid == source) {
++            let _ = port_unbind(port, timer);
++            let _ = handle_close(timer);
++        }
++    }
++}
+diff --git a/userland/sora/src/main.rs b/userland/sora/src/main.rs
+index 0c02c217..90840efb 100644
+--- a/userland/sora/src/main.rs
++++ b/userland/sora/src/main.rs
+@@ -2694,6 +2694,8 @@ const WIRE_PREFIX: u8 = 24;
+ /// Sora's end of the frame-provider admin channel (usb0's driver, or on amd64 the virtio network
+ /// driver); 0 when absent.
+ static FRAME_ADMIN: AtomicU32 = AtomicU32::new(0);
++/// Sora's end of the virtio socket driver's admin channel; 0 when absent.
++static STREAM_ADMIN: AtomicU32 = AtomicU32::new(0);
+ /// Sora's ends of the drivers' storage control channels, one per storage slot
+ /// (`sora::StorageTransport`: usb0, usb1, host2, then NVMe since J803); 0 = none.
+ static STORAGE_CONTROLS: [AtomicU32; sora::STORAGE_DEVICES] =
+@@ -8080,6 +8082,10 @@ fn eval_command(
+         } else {
+             run_program_granted(initrd, &cmd.args, true);
+         }
++    } else if cmd.name == "baton" {
++        // baton [caps|net|check]: the client of the host's Baton service, with one connection
++        // to it. This word is the only way a program gets one.
++        baton_command(initrd, &cmd.args);
+     } else if cmd.name == "smart" {
+         if cmd.args.is_empty() {
+             smart_status();
+@@ -13457,6 +13463,18 @@ fn spawn_virtio_disk(initrd: Handle) {
+                     log(b"virtio: PCI network device; drv-virtio-net serves frames\n");
+                 }
+             }
++            if let Some((resource, bootstrap)) = bus.find(&virtio_pci::SOCKET) {
++                if let Some(admin) = start_virtio_driver(
++                    initrd,
++                    kumo_abi::DRV_VIRTIO_VSOCK_PATH,
++                    b"drv-virtio-vsock",
++                    resource,
++                    &bootstrap.encode(),
++                ) {
++                    STREAM_ADMIN.store(admin.0, Ordering::Relaxed);
++                    log(b"virtio: PCI socket device; drv-virtio-vsock reaches the host\n");
++                }
++            }
+         }
+     }
+     let Some(window) = board().and_then(|board| board.spec().virtio_mmio) else {
+@@ -13531,6 +13549,51 @@ fn start_virtio_disk(initrd: Handle, resource: Handle, bootstrap: &[u8]) -> bool
+     true
+ }
+ 
++/// `baton [args...]`: run the Baton client with a fresh connection to the host as its cap0.
++fn baton_command(initrd: Handle, args: &[alloc::string::String]) {
++    let admin = Handle(STREAM_ADMIN.load(Ordering::Relaxed));
++    if admin.0 == 0 {
++        log(b"baton: no channel to a host on this machine\n");
++        fail_status(1);
++        return;
++    }
++    let (ours, theirs) = channel_create_pair();
++    let (Some(client), Some(driver)) = (syscall_handle(ours), syscall_handle(theirs)) else {
++        log(b"baton: channel unavailable\n");
++        fail_status(1);
++        return;
++    };
++    if channel_write_with_handle(admin, b"S".as_ptr(), 1, driver) != Errno::Ok.status() {
++        let _ = handle_close(driver);
++        let _ = handle_close(client);
++        log(b"baton: drv-virtio-vsock is gone\n");
++        fail_status(1);
++        return;
++    }
++    let mut slots: [&[u8]; MAX_ARGV] = [b""; MAX_ARGV];
++    slots[0] = b"baton";
++    let mut count = 1;
++    for arg in args.iter().take(MAX_ARGV - 1) {
++        slots[count] = arg.as_bytes();
++        count += 1;
++    }
++    CAP0_OVERRIDE.store(client.0, Ordering::Relaxed);
++    run_with_startup_input(
++        initrd,
++        kumo_abi::BATON_PATH.as_bytes(),
++        b"baton",
++        Some(&slots[..count]),
++        true,
++        FsGrant::None,
++        false,
++        false,
++        StdinMode::None,
++        false,
++    );
++    CAP0_OVERRIDE.store(0, Ordering::Relaxed);
++    let _ = handle_close(client);
++}
++
+ /// Start the driver at `path` and send it `resource` with its `bootstrap` frame. Returns Sora's
+ /// end of the driver's channel.
+ fn start_virtio_driver(
+@@ -14953,13 +15016,20 @@ fn run_with_startup_input_full(
+         Some(pairs) => env_transfer_handle(pairs),
+         None => 0,
+     };
+-    let cap0_override = Handle(CAP0_OVERRIDE.load(Ordering::Relaxed));
+-    let initrd_child_raw = if grant_initrd && cap0_override.0 != 0 {
++    // Taken, not read: no other program that starts while this one runs may get it.
++    let cap0_override = if grant_initrd {
++        Handle(CAP0_OVERRIDE.swap(0, Ordering::Relaxed))
++    } else {
++        Handle(0)
++    };
++    let initrd_child_raw = if cap0_override.0 != 0 {
+         // `payload fetch`: the child's cap0 is the writable payload VMO, not the initrd.
+-        handle_duplicate(
+-            cap0_override,
+-            Rights::READ | Rights::WRITE | Rights::TRANSFER,
+-        )
++        // `baton`: it is the channel to the host, which the child also waits on.
++        let rights = Rights::READ | Rights::WRITE | Rights::TRANSFER;
++        match handle_duplicate(cap0_override, rights | Rights::WAIT) {
++            u64::MAX => handle_duplicate(cap0_override, rights), // a VMO has nothing to wait for
++            copy => copy,
++        }
+     } else if grant_initrd {
+         handle_duplicate(initrd, Rights::READ | Rights::TRANSFER)
+     } else {
+diff --git a/userland/sora/src/virtio_pci.rs b/userland/sora/src/virtio_pci.rs
+index a3f9b93c..23269f0d 100644
+--- a/userland/sora/src/virtio_pci.rs
++++ b/userland/sora/src/virtio_pci.rs
+@@ -16,7 +16,9 @@ use kumo_pcie::function::{
+     COMMAND_MEMORY, CONFIG_LEN, DEVICES, FUNCTIONS,
+ };
+ use kumo_rt::{handle_close, resource_create_child, resource_mint_mmio, vmar_map, vmar_unmap};
+-use kumo_virtio::pci::{is_block, is_console, is_net, locate, Bootstrap, PciTransport, Window};
++use kumo_virtio::pci::{
++    is_block, is_console, is_net, is_vsock, locate, Bootstrap, PciTransport, Window,
++};
+ use kumo_virtio::{block, device_features, ids, net};
+ use niji_loader::acpi::mcfg::{find_segment, EcamWindow};
+ use niji_loader::acpi::{RootTable, Rsdp, SdtHeader, RSDP_V2_MIN_LEN, SDT_HEADER_LEN};
+@@ -180,6 +182,14 @@ pub const NETWORK: Kind = Kind {
+     missing: b"virtio: no network device on PCI bus 0\n",
+ };
+ 
++pub const SOCKET: Kind = Kind {
++    matches: is_vsock,
++    id: ids::SOCKET,
++    irq: x86_msi::FIRST_VECTOR + 3,
++    refuse: |_| None,
++    missing: b"virtio: no socket device on PCI bus 0\n",
++};
++
+ /// Bus 0's configuration space, mapped for as long as this lives.
+ pub struct Bus {
+     root: Handle,
+diff --git a/xtask/src/main.rs b/xtask/src/main.rs
+index 1b568d58..643da720 100644
+--- a/xtask/src/main.rs
++++ b/xtask/src/main.rs
+@@ -2045,7 +2045,7 @@ fn build_x86_user_bin(root: &Path, package: &str) -> Result<Vec<u8>, String> {
+ /// The AMD64 boot initrd: the first-light program, the supervisor and (j913, U3a) the
+ /// architecture-neutral services Sora starts — svc-health, ttyd, drv-blk + fatfs over a FAT32
+ /// image, identityd and its files, the Lua REPL and the small tools; and the VirtIO drivers with
+-/// what they serve (redoxfsd, netstack, netprobe). Board drivers (Mali, xHCI, NVMe, I2C-HID,
++/// what they serve (redoxfsd, netstack, netprobe, baton). Board drivers (Mali, xHCI, NVMe, I2C-HID,
+ /// thermal, PL011, AX88), the graphics clients, relibc/std programs and the Linux persona stay
+ /// arm64-only for now.
+ fn build_x86_initrd(root: &Path) -> Result<Vec<u8>, String> {
+@@ -2057,6 +2057,8 @@ fn build_x86_initrd(root: &Path) -> Result<Vec<u8>, String> {
+     let drv_virtio_blk = build_x86_user_bin(root, "drv-virtio-blk")?;
+     let drv_virtio_console = build_x86_user_bin(root, "drv-virtio-console")?;
+     let drv_virtio_net = build_x86_user_bin(root, "drv-virtio-net")?;
++    let drv_virtio_vsock = build_x86_user_bin(root, "drv-virtio-vsock")?;
++    let baton = build_x86_user_bin(root, "baton")?;
+     let netstack = build_x86_user_bin(root, "netstack")?;
+     let netprobe = build_x86_user_bin(root, "netprobe")?;
+     let fatfs = build_x86_user_bin(root, "fatfs")?;
+@@ -2088,6 +2090,8 @@ fn build_x86_initrd(root: &Path) -> Result<Vec<u8>, String> {
+             drv_virtio_console.as_slice(),
+         ),
+         (kumo_abi::DRV_VIRTIO_NET_PATH, drv_virtio_net.as_slice()),
++        (kumo_abi::DRV_VIRTIO_VSOCK_PATH, drv_virtio_vsock.as_slice()),
++        (kumo_abi::BATON_PATH, baton.as_slice()),
+         (kumo_abi::initrd::NETSTACK_PATH, netstack.as_slice()),
+         (kumo_abi::initrd::NETPROBE_PATH, netprobe.as_slice()),
+         (FATFS_PATH, fatfs.as_slice()),

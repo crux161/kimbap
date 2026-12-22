@@ -202,7 +202,7 @@ fi
 grep -qx 'CONFIG_FEATURE_WGET_LONG_OPTIONS=y' "$busybox/.config" ||
     fail "BusyBox must support wget --post-file for discovery uploads"
 build_busybox -j"$jobs" busybox
-for tool in kvm-probe/kvm-probe tools/kimbap-stamp tools/kimbap-init tools/kimbap-console tools/kimbap-net; do
+for tool in kvm-probe/kvm-probe tools/kimbap-stamp tools/kimbap-init tools/kimbap-console tools/kimbap-net tools/kimbap-baton; do
     x86_64-linux-gnu-gcc -static -s -O2 -Wall -Wextra -Werror -ffile-prefix-map="$root=/src/kimbap" \
         -o "$work/${tool#*/}" "$root/host/$tool.c"
 done
@@ -271,6 +271,7 @@ file /bin/kimbap-kvm-probe $work/kvm-probe 0755 0 0
 file /bin/kimbap-stamp $work/kimbap-stamp 0755 0 0
 file /bin/kimbap-console $work/kimbap-console 0755 0 0
 file /bin/kimbap-net $work/kimbap-net 0755 0 0
+file /bin/kimbap-baton $work/kimbap-baton 0755 0 0
 file /bin/crosvm $work/crosvm 0755 0 0
 dir /var 0755 0 0
 dir /var/empty 0755 0 0

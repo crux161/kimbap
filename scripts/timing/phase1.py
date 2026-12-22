@@ -145,6 +145,10 @@ def parse(path, phase=1, console=False):
             failed = marks.get("KIMBAP_NET_FAILED") or marks.get("KIMBAP_CONSOLE_FAILED")
             row["ok"] = False
             row["failure"] = "network: " + (" ".join(failed[1]) if failed else "no KIMBAP_NET_READY")
+        elif marks.get("KIMBAP_BATON_READY", (0, []))[1][:1] != ["sandboxed"]:
+            failed = marks.get("KIMBAP_BATON_FAILED") or marks.get("KIMBAP_CONSOLE_FAILED")
+            row["ok"] = False
+            row["failure"] = "Baton: " + (" ".join(failed[1]) if failed else "no KIMBAP_BATON_READY")
         elif marks.get("KIMBAP_ROUTE_READY", (0, []))[1][:1] != ["sandboxed"]:
             failed = marks.get("KIMBAP_ROUTE_FAILED")
             row["ok"] = False
@@ -206,7 +210,7 @@ def summarize(paths, out, phase=1, console=False):
     verdict = "PASS" if gate["pass"] else "FAIL"
     reached = "Sora under sandboxed crosvm" if phase == 2 else "sandboxed crosvm"
     if console:
-        reached += " and passed the console, data disk, virtio-console, network and routed network checks"
+        reached += " and passed the console, data disk, virtio-console, network, Baton and routed network checks"
     print(f"Phase {phase} gate {verdict}: {passed}/{len(rows)} runs reached {reached} (need {GATE_RUNS}/{GATE_RUNS}); "
           f"KVM_READY p95 {p95 if p95 is None else f'{p95:.6f}'} s (limit {GATE_P95_SECONDS} s)")
     print(f"Raw timings: {out / 'timings.csv'}  Summary: {out / 'summary.json'}")
@@ -403,7 +407,7 @@ def main():
         command.add_argument("--phase", type=int, choices=(1, 2), default=1,
                              help="2 also requires KUMO to reach Sora under sandboxed crosvm")
         command.add_argument("--console", action="store_true",
-                             help="also require the Phase 3 console, data disk, virtio-console, network and routed network checks (images built with KUMO_CONSOLE)")
+                             help="also require the Phase 3 console, data disk, virtio-console, network, Baton and routed network checks (images built with KUMO_CONSOLE)")
 
     args = parser.parse_args()
     if args.command == "summarize":

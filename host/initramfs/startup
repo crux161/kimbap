@@ -215,10 +215,42 @@ launch_net() {
     return 1
 }
 
+# Phase 3 Baton check, in the same test images: over vsock, KUMO asks this host
+# who it is and what it knows of the guest's network, then sends what the host
+# must refuse and 1 MiB of echoes. KUMO takes its lease when a program first uses
+# the network, which none has here, so the host must say that there is none.
+launch_baton() {
+    label=$1
+    shift
+    /bin/busybox cp /lib/kimbap/CROSVM_VARS.fd /run/console-vars.fd
+    if /bin/kimbap-net -s /run/kimbap-net.state "baton-$label" \
+        /bin/kimbap-baton -n /run/kimbap-net.state 3 "baton-$label" /bin/kimbap-console \
+        -x caps "baton caps" "baton: host boot $(/bin/busybox cat /proc/sys/kernel/random/boot_id)" \
+        -x state "baton net" "baton: network 10.77.0.2/24 host 10.77.0.1 carrier=yes leased=no" \
+        -x check "baton check" "baton: check PASS" \
+        "baton-$label" /lib/kimbap/console/password 0 "/run/baton-$label.sock" \
+        /bin/crosvm --no-syslog run --cpus 1 --mem 1088 \
+        --bios /lib/kimbap/CROSVM_CODE.fd --pflash path=/run/console-vars.fd \
+        --block path=/lib/kimbap/console/serve.img,ro=true \
+        --net tap-fd=@TAP@,mac=@MAC@ --vsock cid=3 \
+        --socket "/run/baton-$label.sock" \
+        --serial type=stdout,hardware=serial,num=1,stdin=true "$@" 2> "/run/baton-$label.err"; then
+        /bin/kimbap-stamp KIMBAP_BATON_READY "$label"
+        return 0
+    fi
+    count=0
+    while IFS= read -r line && [ "$count" -lt 40 ]; do
+        printf 'KIMBAP_CONSOLE_STDERR\t%s\t%s\n' "baton-$label" "$line"
+        count=$((count + 1))
+    done < "/run/baton-$label.err"
+    return 1
+}
+
 # Phase 3 routed network check, in the same test images. The guest goes out
 # through the host's Ethernet: to an echo server on the machine that collects
 # the report, one port above the receiver's, and to a public web server, found
-# through the uplink's own resolver.
+# through the uplink's own resolver. Then the host must tell it, over Baton, that
+# this way out is there.
 launch_route() {
     label=$1
     shift
@@ -233,15 +265,18 @@ launch_route() {
     fi
     read -r uplink _ _ resolver < /run/kimbap-uplink
     /bin/busybox cp /lib/kimbap/CROSVM_VARS.fd /run/console-vars.fd
-    if /bin/kimbap-net -n "peer.kimbap=${peer%:*}" -u "$uplink" -r "$resolver" "route-$label" /bin/kimbap-console \
+    if /bin/kimbap-net -s /run/kimbap-net.state -n "peer.kimbap=${peer%:*}" -u "$uplink" -r "$resolver" "route-$label" \
+        /bin/kimbap-baton -n /run/kimbap-net.state 3 "route-$label" /bin/kimbap-console \
         -x resolver "netpolicy dns 10.77.0.1 53 53 off" "dns server granted" \
         -x peer "net netprobe reach peer.kimbap $((${peer#*:} + 1)) 4096" "netprobe: reach PASS" \
         -x web "net netprobe web example.com" "netprobe: web PASS" \
+        -x leased "baton net" "baton: network 10.77.0.2/24 host 10.77.0.1 carrier=yes leased=yes" \
+        -x uplink "baton net" "baton: uplink=yes carrier=yes resolver-answered=yes" \
         "route-$label" /lib/kimbap/console/password 0 "/run/route-$label.sock" \
         /bin/crosvm --no-syslog run --cpus 1 --mem 1088 \
         --bios /lib/kimbap/CROSVM_CODE.fd --pflash path=/run/console-vars.fd \
         --block path=/lib/kimbap/console/serve.img,ro=true \
-        --net tap-fd=@TAP@,mac=@MAC@ \
+        --net tap-fd=@TAP@,mac=@MAC@ --vsock cid=3 \
         --socket "/run/route-$label.sock" \
         --serial type=stdout,hardware=serial,num=1,stdin=true "$@" 2> "/run/route-$label.err"; then
         /bin/kimbap-stamp KIMBAP_ROUTE_READY "$label"
@@ -275,6 +310,7 @@ phase1() {
         launch_vcon sandboxed || launch_vcon unsandboxed --disable-sandbox || :
         /bin/busybox rm -f /run/kumo-text.img
         launch_net sandboxed || launch_net unsandboxed --disable-sandbox || :
+        launch_baton sandboxed || launch_baton unsandboxed --disable-sandbox || :
         case " $cmdline " in
             *" kimbap.upload=http://"*)
                 launch_route sandboxed || launch_route unsandboxed --disable-sandbox || :

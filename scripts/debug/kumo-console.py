@@ -19,7 +19,7 @@
          device: KUMO must lease an address, look a name up and have 1 MiB echoed back exactly
          by kumo-peer.py within 15 s.
 
-Needs build/kumo-patches/0001 to 0007 applied to vendor/kumo, and mtools. Exit status 0 means
+Needs build/kumo-patches/0001 to 0009 applied to vendor/kumo, and mtools. Exit status 0 means
 every check passed. Transcripts land in --out/{serve,halt,disk,rodisk,data,data-after,vcon,net}.log;
 vcon's COM1 is in vcon-com1.log.
 """
@@ -325,6 +325,9 @@ def serve_checks(guest, password, hold):
         yield label, echoes(guest)
         if label == "echo round trip":
             guest.quiet(hold)
+    # This guest has no socket device; baton-lab.py checks one that has.
+    yield "no host to ask is said so", guest.wait(
+        b"baton: no channel to a host on this machine", 10, guest.send("baton check"))
     yield from alive(guest)
 
 
