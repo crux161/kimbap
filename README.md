@@ -60,7 +60,7 @@ On the amd64 Linux KVM runner, the nested lane repeats the direct-kernel smoke b
 python3 scripts/timing/phase1.py qemu --images out/nuc7i5dnhe --runs 10 --out out/timing-qemu
 ```
 
-On the NUC, the hardware lane uses Intel AMT. Warm resets from Linux hang this NUC, and its firmware ignores the netboot priority without F10. For each run, AMT forces a one-time PXE boot and power-cycles the host. Build `nuc-verify-efi` with the upload settings, using a fresh token and an upload URL of the form `http://<receiver-ip>:<port>/report/<token>`. Then run the harness from an interactive terminal. It prompts for the AMT admin password, which is the MEBx password on a locally provisioned NUC. `KIMBAP_AMT_PASSWORD` supplies it for unattended use. Run `amt-check` once to test AMT access on its own.
+On the NUC, the hardware lane uses Intel AMT. The NUC's firmware ignores the netboot priority without F10, so for each run AMT forces a one-time PXE boot and power-cycles the host. Build `nuc-verify-efi` with the upload settings, using a fresh token and an upload URL of the form `http://<receiver-ip>:<port>/report/<token>`. Then run the harness from an interactive terminal. It prompts for the AMT admin password, which is the MEBx password on a locally provisioned NUC. `KIMBAP_AMT_PASSWORD` supplies it for unattended use. Run `amt-check` once to test AMT access on its own. `--cycles 20` adds 20 boots in which KUMO switches the NUC off or reboots it, in turn (images built with `KUMO_CONSOLE`). Each writes 64 MiB first and checks them afterwards. The gate needs 10 of each, and a session takes about half an hour.
 
 ```sh
 python3 scripts/timing/phase1.py nuc --amt-host <NUC-AMT-address> \
@@ -78,7 +78,7 @@ The host can boot KUMO from its ESP under crosvm's guest UEFI firmware. `KIMBAP_
 
 The firmware is ChromiumOS's crosvm build of OVMF: upstream `edk2-stable202211` and ten crosvm patches, pinned in [the firmware lockfile](build/edk2-crosvm.lock) with the patches under `build/edk2-crosvm/`. `make fetch-guest-firmware` needs network access. `make guest-firmware` runs offline in the builder and writes `CROSVM_CODE.fd`, `CROSVM_VARS.fd`, and `SHA256SUMS` to `out/guest-firmware`.
 
-KUMO carries nine patches at the pinned commit (see their headers in `build/kumo-patches/`), applied in order. `0001` is needed for x86 first light. `0002` adds a debug-only panic trigger that does nothing unless asked. `0003` starts Phase 3: with `options = kumo.serve` in `nijigumo.conf`, amd64 KUMO stays up and serves a login on COM1 instead of halting after Sora's marker. `0004` adds MSI-X device interrupts, PCI discovery, and the VirtIO PCI transport, so that KUMO mounts a writable `virtio-blk` disk. `0005` adds the RedoxFS server and a 64 MiB write-and-verify tool for that disk. `0006` puts KUMO's terminal on `virtio-console` as well as COM1. `0007` gives KUMO a network over `virtio-net`. `0008` makes that network work behind a real network card, and lets the network probe fetch a web page. `0009` adds `virtio-vsock` and the `baton` command, which asks the host about itself. Build KUMO's amd64 image with the KUMO toolchain on the development machine, at console level 7. At KUMO's default level the kernel checks and Sora's serving marker stay off COM1, so a default build never reports `KIMBAP_KUMO_READY`. Then package the staged ESP in the builder. `kumo-esp.py` writes a GPT disk with fixed GUIDs, volume ID, file order, and timestamps, so the same staged tree gives the same image.
+KUMO carries ten patches at the pinned commit (see their headers in `build/kumo-patches/`), applied in order. `0001` is needed for x86 first light. `0002` adds a debug-only panic trigger that does nothing unless asked. `0003` starts Phase 3: with `options = kumo.serve` in `nijigumo.conf`, amd64 KUMO stays up and serves a login on COM1 instead of halting after Sora's marker. `0004` adds MSI-X device interrupts, PCI discovery, and the VirtIO PCI transport, so that KUMO mounts a writable `virtio-blk` disk. `0005` adds the RedoxFS server and a 64 MiB write-and-verify tool for that disk. `0006` puts KUMO's terminal on `virtio-console` as well as COM1. `0007` gives KUMO a network over `virtio-net`. `0008` makes that network work behind a real network card, and lets the network probe fetch a web page. `0009` adds `virtio-vsock` and the `baton` command, which asks the host about itself. `0010` makes `poweroff` and `reboot` work, for the host as well if it offers that. Build KUMO's amd64 image with the KUMO toolchain on the development machine, at console level 7. At KUMO's default level the kernel checks and Sora's serving marker stay off COM1, so a default build never reports `KIMBAP_KUMO_READY`. Then package the staged ESP in the builder. `kumo-esp.py` writes a GPT disk with fixed GUIDs, volume ID, file order, and timestamps, so the same staged tree gives the same image.
 
 ```sh
 git submodule update --init vendor/kumo
@@ -91,6 +91,7 @@ git -C vendor/kumo apply ../../build/kumo-patches/0006-x86-virtio-console.patch
 git -C vendor/kumo apply ../../build/kumo-patches/0007-x86-virtio-net.patch
 git -C vendor/kumo apply ../../build/kumo-patches/0008-x86-routed-network.patch
 git -C vendor/kumo apply ../../build/kumo-patches/0009-x86-virtio-vsock-baton.patch
+git -C vendor/kumo apply ../../build/kumo-patches/0010-x86-power.patch
 (cd vendor/kumo && KUMO_CONSOLE_LOGLEVEL=7 cargo xtask image --arch x86_64 --hardware generic-uefi-x86_64)
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kimbap-builder make fetch-guest-firmware
 docker run --rm --network=none --user "$(id -u):$(id -g)" -v "$PWD:/workspace" kimbap-builder make guest-firmware kumo-esp
@@ -114,7 +115,7 @@ docker run --rm --network=none --cap-add NET_ADMIN --cap-add SYS_ADMIN --device 
   kimbap-builder python3 /workspace/scripts/debug/net-lab.py
 ```
 
-[Baton](baton/protocol/README.md), the protocol between KUMO and the host, has a check too. It plays a guest that breaks the rules against the host's `kimbap-baton`, then boots the test image from `make kumo-console` and runs KUMO's `baton check` against it, and then puts KUMO in front of hosts that break the rules. It takes about 45 s and needs `vhost-vsock` in the kernel under the containers, which OrbStack has. Without KUMO's image, add `--no-kumo`:
+[Baton](baton/protocol/README.md), the protocol between KUMO and the host, has a check too. It plays a guest that breaks the rules against the host's `kimbap-baton`, then boots the test image from `make kumo-console` and runs KUMO's `baton check`, `poweroff` and `reboot` against it, and then puts KUMO in front of hosts that break the rules. It takes about 75 s and needs `vhost-vsock` in the kernel under the containers, which OrbStack has. Without KUMO's image, add `--no-kumo`:
 
 ```sh
 docker run --rm --network=none --security-opt seccomp=unconfined --device-cgroup-rule 'c 10:* rwm' \

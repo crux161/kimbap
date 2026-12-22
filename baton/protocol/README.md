@@ -34,6 +34,8 @@ The host answers the requests of a connection in order, one at a time, and reads
 | 3 | BAD_FRAME | the length is out of range, so the next frame cannot be found; opcode and id are 0 | closes |
 | 4 | BAD_REQUEST | a status, a flag or a body that the operation does not have | stays |
 | 5 | UNAVAILABLE | offered, but the host cannot answer now | stays |
+| 6 | BUSY | another transition is under way | stays |
+| 7 | NOT_PREPARED | there is no transition to commit or cancel; it may have expired | stays |
 
 They are checked in this order: length, version, status and flags, opcode, body. A reply other than OK has an empty body, except for UNSUPPORTED_VERSION.
 
@@ -43,11 +45,26 @@ They are checked in this order: length, version, status and flags, opcode, body.
 | --- | --- | --- | --- |
 | 1 | GetCapabilities | empty | 32 bytes, below |
 | 2 | GetNetworkState | empty | 16 bytes, below |
-| 3 | PowerOff | | reserved: refused as UNSUPPORTED for now |
-| 4 | Reboot | | reserved: refused as UNSUPPORTED for now |
+| 3 | PowerOff | 4 bytes, below | 4 bytes, below |
+| 4 | Reboot | 4 bytes, below | 4 bytes, below |
 | 5 | Echo | up to 4080 bytes | the same bytes |
 
-These only read, so sending a request again under the same id is harmless and is answered again. The lifecycle operations will need more: one transition at a time, and an id that is seen twice acknowledged without acting twice.
+GetCapabilities, GetNetworkState and Echo only read, so sending one again under the same id is harmless and is answered again.
+
+**PowerOff** and **Reboot** switch the whole machine off or restart it: the host too, not only the VM. The host offers them only if it was started that way. It refuses them as UNSUPPORTED otherwise, and KUMO then switches off or resets just its VM. A transition takes two steps, so that KUMO stops its programs only when the host has agreed, and the host acts only when KUMO has flushed.
+
+| Offset | Size | Request | OK reply |
+| --- | --- | --- | --- |
+| 0 | 2 | step: 1 prepare, 2 commit, 3 cancel | time limit in ms, 4 bytes |
+| 2 | 2 | 0 | |
+
+1. *Prepare.* The host agrees, and waits 30 s for the commit. The limit in the reply counts from the first prepare. If it passes, or the VM ends first, the host drops the transition, records that, and carries on.
+2. KUMO stops whatever could write, and flushes.
+3. *Commit.* From here on the host acts in any case. KUMO switches its VM off. If the VM has not ended after 15 s, the limit in this reply, the host stops it. Then PID 1 ends the host's processes, syncs, and powers off or restarts.
+
+*Cancel* drops a prepared transition; its reply's limit is 0.
+
+All steps of a transition carry the id of its prepare. The host knows a transition by its opcode and id, not by its connection, so a client that lost a reply can connect again and repeat the step. A repeated prepare or commit is acknowledged and does nothing more. There is one transition at a time: while it lasts, any other opcode or id is BUSY. So is cancelling after the commit.
 
 **GetCapabilities**
 
@@ -80,4 +97,4 @@ These only read, so sending a request again under the same id is harmless and is
 
 ## Vectors
 
-[vectors.txt](vectors.txt) holds one exchange per line: a name, the request, the reply, in hex. `{boot}` stands for the 16 bytes of the boot ID, and the network reply is the one for the state in the line starting with `state`. KUMO carries a copy, and `scripts/debug/baton-lab.py` checks that both are the same.
+[vectors.txt](vectors.txt) holds one exchange per line: a name, the request, the reply, in hex. The exchanges after the line `transitions` are for a host that offers them, in that order. `{boot}` stands for the 16 bytes of the boot ID, and the network reply is the one for the state in the line starting with `state`. KUMO carries a copy, and `scripts/debug/baton-lab.py` checks that both are the same.

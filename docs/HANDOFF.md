@@ -36,7 +36,7 @@ Nearly all of the boot time is the kernel. The boot clock starts in early kernel
 Build in the pinned container (`build/Containerfile`), which runs on arm64 or amd64. It includes upstream Rust 1.88.0, verified by hash. Serve images with the KUMO proxyDHCP/TFTP overlay (`pxehost-kumo`, built by `vendor/kumo/scripts/build-pxehost-kumo.sh`).
 
 - **Reports come back over HTTP.** Build `nuc-verify-efi` with `DISCOVERY_UPLOAD_URL=http://<receiver>:<port>/report/<token>`, `DISCOVERY_CLIENT_IPV4` (the NUC's reserved address), and `DISCOVERY_NETMASK`. Use a fresh random token per run directory and keep it under `out/`. The image brings up `e1000e` and POSTs the report.
-- **Warm resets hang this NUC.** A reboot from Linux (`reboot(2)`, BusyBox `reboot -f`) leaves both HDMI ports dark, and the firmware never PXE-boots. Use a cold start.
+- **A reboot from Linux needs AMT's Force PXE set first.** With it, PID 1's `reboot(2)` came back over PXE in 10 of 10 tries. Before AMT was in use, reboots left both HDMI ports dark and never PXE-booted. Whether they hung or went on to the disk without video was not found out, and a reboot without Force PXE has not been tried since.
 - **The firmware ignores the netboot priority.** A cold boot goes to disk unless someone presses F10, even with IPv4 netboot listed first.
 - **AMT solves both.** `scripts/timing/amt.py` sets a one-time "Intel(r) AMT: Force PXE Boot" and requests a power cycle (CIM power state 5) over WS-Management on port 16992. `phase1.py amt-check --amt-host <addr>` does this once. The password is the MEBx password, because this unit was provisioned locally in Ctrl+P. The harness prompts for it, and `KIMBAP_AMT_PASSWORD` can supply it instead. Never commit it.
 - **Serial.** AMT Serial-over-LAN mirrors COM-style output from the ME's PCI UART at `00:16.3`. `vendor/kumo/scripts/amt-sol.py` is the client.
@@ -129,7 +129,6 @@ The console input is crosvm's own stdin (`--serial ...,stdin=true`), a pipe held
 **Known limits**
 
 - *Console input is slow in bursts.* Each character of a pasted line takes one 50 ms tick to echo. The kernel delivers the whole burst in one message within 3 ms, and then every thread blocks until the next tick. `ttyd` reads one message per `port_wait`, so messages already queued probably wait for the tick's wake. The fix belongs in KUMO's userland. Typing by hand is unaffected.
-- *`reboot` and `shutdown` do not work from the guest.* The x86 `system_reset` and `system_off` are empty.
 - *The login shell is `kumoza`,* KUMO's recovery shell, because the x86 initrd has no `/bin/brush`. Accounts are locked unless the image is built with a shadow file (`cargo xtask passwd`, or `KUMO_SHADOW`).
 - *KUMO's own x86 checks are still red for older reasons.* `x86-smoke` expects `ABIv3`, and 21 kernel unit tests fail with `arch_x86_64`. Both are the same without `0003`.
 
@@ -272,7 +271,7 @@ Limits:
 | `host/tools/kimbap-baton.c` | wraps the VMM's command, listens on CID 2 port 4050, and answers from a child that has its own user, an empty root and no capabilities |
 | `kimbap-net -s FILE` | keeps the facts `GetNetworkState` reports, and holds a lock on the file while they are true |
 
-- The guest can ask who the host is, ask what the host knows of its network, and send an echo. **Nothing in it can change the host yet.** `PowerOff` and `Reboot` have numbers, and the host refuses them.
+- The guest can ask who the host is, ask what the host knows of its network, and send an echo. Switching the host off or restarting it is offered only on request (next section).
 - The host serves only the CID it gave its VM. The kernel drops packets with a forged one.
 - A frame is at most 4 KiB. A guest that sends half a frame, or takes no replies, loses its connection after 5 s, and meanwhile the other connections are served.
 - If `kimbap-net` dies, the host says the network state is unavailable instead of repeating old facts.
@@ -288,13 +287,51 @@ Limits:
 - *One connection at a time from KUMO.* A second `baton` ends the first one's connection. The host serves up to four.
 - *One VM.* The host's port is fixed, so a second `kimbap-baton` cannot start.
 
+### Power-off and reboot
+
+`poweroff` and `reboot` in KUMO's shell now end the whole machine, the host included. `build/kumo-patches/0010-x86-power.patch` is KUMO's part.
+
+| Step | Who |
+| --- | --- |
+| Ask whether the host offers it, then *prepare*. The host agrees and waits 30 s for the commit | Sora, through `userland/baton`; `kimbap-baton -t SOCKET` |
+| Stop the file servers of mounted volumes. They flush whatever they acknowledge, so nothing is left to write back | Sora |
+| *Commit.* From here on the host acts in any case | Sora |
+| Leave the VM: ACPI's S5, or the reset register, both found in the FADT and DSDT | the kernel |
+| Wait 15 s for the VMM to end, else stop it through its socket, then by signal | `kimbap-baton`, which exits with 40 (power-off) or 41 (reboot) |
+| End the processes, sync, `reboot(2)` | PID 1, on SIGTERM or SIGINT from its caller |
+
+- If the host does not offer it, or there is no host to ask, only the VM ends, and KUMO says so.
+- A host that refuses leaves KUMO running with its disks. A host that agreed but does not confirm the commit leaves KUMO running without them, since they are stopped by then.
+- A prepared transition that is not committed in time is dropped and recorded (`KIMBAP_TRANSITION`), and the guest runs on. The rules on repeated and competing requests are in [the protocol](../baton/protocol/README.md).
+- `halt` still stops only KUMO's CPU.
+- Only test images act on a transition so far, at the end of `host/initramfs/startup`. A real supervisor has to do the same with `kimbap-baton`'s exit status.
+- Sora does not get the exit code of a child that had to wait. Its first version therefore took the host's refusal for a yes. The `baton` program now sends one last byte if it succeeded, and nothing else counts as success.
+
+**The power cycle gate passes on the NUC**, on 2026-12-21: 10 of 10 power-offs and 10 of 10 reboots in one session (`phase1.py nuc --runs 1 --cycles 20`, image `c356ce34…`), which also passed one full run. In each cycle KUMO wrote 64 MiB to a RedoxFS disk and then asked for the transition. A second guest read the pattern back before PID 1 acted.
+
+| Measure | Result |
+| --- | --- |
+| Proof of a power-off | AMT found the NUC off and had to power it on, 10 of 10 |
+| Proof of a reboot | the next boot came with a new boot ID and no AMT power action, 10 of 10 |
+| Prepare to commit | 3 to 5 ms |
+| Commit to the VMM's end | 0.10 to 0.14 s, always with status 0 |
+| Report to the next boot's first request, after a reboot | 34 to 36 s |
+
+crosvm's source maps a guest reset to exit status 32, but it ended with 0 here too. The harness accepts either.
+
+`baton-lab.py` covers what the NUC runs did not: repeated, competing, late and missing commits, a VMM that ignores the guest's end or SIGTERM, a dead service, and hosts that refuse or go silent. It fails, as it should, when a repeated prepare gains time, a commit needs no prepare, or the host waits too long for the VMM.
+
+Limits:
+
+- *The disk is a file in the host's RAM.* The check shows that what KUMO wrote survives its own power-off or reset. It says nothing about a disk across the host's power-off, which needs storage the NUC may write to.
+- *Force PXE has to be set before a reboot,* so the harness does that when the report arrives. Otherwise the firmware goes to the disk.
+
 **Next slices, in order**
 
-1. **`PowerOff` and `Reboot` over Baton.** KUMO must stop its programs, flush its disks and end itself, which first needs `system_off` and `system_reset` on x86. The host needs a deadline for a guest that does not finish.
-2. **The rest of the Phase 3 gate:** 30 minutes of I/O, and 10 poweroff and 10 reboot cycles.
-3. **Other uplinks:** the bridged Ethernet profile for lab tests, and Wi-Fi.
+1. **The rest of the Phase 3 gate:** 30 minutes of I/O.
+2. **Other uplinks:** the bridged Ethernet profile for lab tests, and Wi-Fi.
 
-Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines, `0004` is 1,970, `0005` is 500, `0006` is 1,900, `0007` is 2,000, `0008` is 200 and `0009` is 2,360.
+Most of this is KUMO code. Decide soon whether it should keep growing as patches here or move to a branch of the KUMO repository. `0003` is 560 lines, `0004` is 1,970, `0005` is 500, `0006` is 1,900, `0007` is 2,000, `0008` is 200, `0009` is 2,360 and `0010` is 1,080.
 
 ## Still open from Phase 2
 

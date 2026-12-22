@@ -152,40 +152,48 @@ launch_vcon() {
     return 1
 }
 
-# Phase 3 data disk check, in the same test images: one guest writes a 64 MiB
-# pattern to a RedoxFS disk and flushes it, crosvm stops, and a second guest on
-# the same disk must read back the SHA-256 worked out when the image was built.
-# The disk lives in RAM, so this covers a guest restart and not a power cut.
-launch_data() {
-    label=$1
-    shift
+# A RedoxFS disk in RAM for the next guests. Sets the seed of the 64 MiB pattern
+# and the pattern's SHA-256, worked out when the image was built.
+new_data_disk() {
     read -r seed digest disk_bytes < /lib/kimbap/console/pattern
     /bin/busybox cp /lib/kimbap/console/data-head.img /run/kumo-data.img
     /bin/busybox truncate -s "$disk_bytes" /run/kumo-data.img
-    for step in fill sum; do
-        command="media redoxprobe $step"
-        name=SUM
-        if [ "$step" = fill ]; then
-            command="$command $seed"
-            name=FILL
-        fi
-        /bin/busybox cp /lib/kimbap/CROSVM_VARS.fd /run/console-vars.fd
-        if ! /bin/kimbap-console -x "$step" "$command" "REDOXPROBE $name PASS sha256=$digest" \
-            "$step-$label" /lib/kimbap/console/password 0 "/run/$step-$label.sock" \
-            /bin/crosvm --no-syslog run --cpus 1 --mem 1088 \
-            --bios /lib/kimbap/CROSVM_CODE.fd --pflash path=/run/console-vars.fd \
-            --block path=/lib/kimbap/console/serve.img,ro=true \
-            --block path=/run/kumo-data.img \
-            --socket "/run/$step-$label.sock" \
-            --serial type=stdout,hardware=serial,num=1,stdin=true "$@" 2> "/run/$step-$label.err"; then
-            count=0
-            while IFS= read -r line && [ "$count" -lt 40 ]; do
-                printf 'KIMBAP_CONSOLE_STDERR\t%s\t%s\n' "$step-$label" "$line"
-                count=$((count + 1))
-            done < "/run/$step-$label.err"
-            return 1
-        fi
-    done
+}
+
+# Boot KUMO with that disk, and run one command that must report the SHA-256.
+data_guest() {
+    name=$1
+    command=$2
+    output=$3
+    shift 3
+    /bin/busybox cp /lib/kimbap/CROSVM_VARS.fd /run/console-vars.fd
+    if /bin/kimbap-console -x "${name%%-*}" "$command" "$output" \
+        "$name" /lib/kimbap/console/password 0 "/run/$name.sock" \
+        /bin/crosvm --no-syslog run --cpus 1 --mem 1088 \
+        --bios /lib/kimbap/CROSVM_CODE.fd --pflash path=/run/console-vars.fd \
+        --block path=/lib/kimbap/console/serve.img,ro=true \
+        --block path=/run/kumo-data.img \
+        --socket "/run/$name.sock" \
+        --serial type=stdout,hardware=serial,num=1,stdin=true "$@" 2> "/run/$name.err"; then
+        return 0
+    fi
+    count=0
+    while IFS= read -r line && [ "$count" -lt 40 ]; do
+        printf 'KIMBAP_CONSOLE_STDERR\t%s\t%s\n' "$name" "$line"
+        count=$((count + 1))
+    done < "/run/$name.err"
+    return 1
+}
+
+# Phase 3 data disk check, in the same test images: one guest writes the pattern
+# and flushes it, crosvm stops, and a second guest on the same disk must read it
+# back. The disk lives in RAM, so this covers a guest restart and not a power cut.
+launch_data() {
+    label=$1
+    shift
+    new_data_disk
+    data_guest "fill-$label" "media redoxprobe fill $seed" "REDOXPROBE FILL PASS sha256=$digest" "$@" || return 1
+    data_guest "sum-$label" "media redoxprobe sum" "REDOXPROBE SUM PASS sha256=$digest" "$@" || return 1
     /bin/kimbap-stamp KIMBAP_DATA_READY "$label"
 }
 
@@ -246,6 +254,12 @@ launch_baton() {
     return 1
 }
 
+start_uplink() {
+    [ ! -f /run/kimbap-uplink ] || return 0
+    /bin/kimbap-uplink > /run/uplink.out 2>&1 || return 1
+    /bin/kimbap-stamp KIMBAP_UPLINK "$(/bin/busybox cat /run/kimbap-uplink)"
+}
+
 # Phase 3 routed network check, in the same test images. The guest goes out
 # through the host's Ethernet: to an echo server on the machine that collects
 # the report, one port above the receiver's, and to a public web server, found
@@ -256,12 +270,9 @@ launch_route() {
     shift
     peer=${cmdline#*kimbap.upload=http://}
     peer=${peer%%/*}
-    if [ ! -f /run/kimbap-uplink ]; then
-        if ! /bin/kimbap-uplink > /run/uplink.out 2>&1; then
-            /bin/kimbap-stamp KIMBAP_ROUTE_FAILED "$label" "$(/bin/busybox cat /run/uplink.out)"
-            return 1
-        fi
-        /bin/kimbap-stamp KIMBAP_UPLINK "$label" "$(/bin/busybox cat /run/kimbap-uplink)"
+    if ! start_uplink; then
+        /bin/kimbap-stamp KIMBAP_ROUTE_FAILED "$label" "$(/bin/busybox cat /run/uplink.out)"
+        return 1
     fi
     read -r uplink _ _ resolver < /run/kimbap-uplink
     /bin/busybox cp /lib/kimbap/CROSVM_VARS.fd /run/console-vars.fd
@@ -291,6 +302,66 @@ launch_route() {
     return 1
 }
 
+# Phase 3 power check, in the same test images: a guest writes the pattern to a
+# disk and asks for a power-off or a reboot of the whole machine. KUMO must end by
+# itself, and a second guest must then find everything that was written. Startup
+# hands the request to PID 1 once the report is out.
+launch_power() {
+    transition=$1
+    label=$2
+    shift 2
+    case "$transition" in
+        poweroff) wanted=40 what=power-off ;;
+        reboot) wanted=41 what=reboot ;;
+    esac
+    new_data_disk
+    /bin/busybox cp /lib/kimbap/CROSVM_VARS.fd /run/console-vars.fd
+    status=0
+    /bin/kimbap-baton -t "/run/power-$label.sock" 3 "power-$label" /bin/kimbap-console -e \
+        -x fill "media redoxprobe fill $seed" "REDOXPROBE FILL PASS sha256=$digest" \
+        -x "$transition" "$transition" "baton: the host takes over the $what" \
+        "power-$label" /lib/kimbap/console/password 0 "/run/power-$label.sock" \
+        /bin/crosvm --no-syslog run --cpus 1 --mem 1088 \
+        --bios /lib/kimbap/CROSVM_CODE.fd --pflash path=/run/console-vars.fd \
+        --block path=/lib/kimbap/console/serve.img,ro=true \
+        --block path=/run/kumo-data.img --vsock cid=3 \
+        --socket "/run/power-$label.sock" \
+        --serial type=stdout,hardware=serial,num=1,stdin=true "$@" 2> "/run/power-$label.err" || status=$?
+    case "$status" in
+        40) echo poweroff > /run/kimbap-transition ;;
+        41) echo reboot > /run/kimbap-transition ;;
+    esac
+    if [ "$status" != "$wanted" ] ||
+        ! /bin/busybox grep -q "^KIMBAP_CONSOLE_READY$tab.*${tab}power-$label\$" "$timings"; then
+        /bin/kimbap-stamp KIMBAP_POWER_FAILED "$label" "$transition: status $status"
+        count=0
+        while IFS= read -r line && [ "$count" -lt 40 ]; do
+            printf 'KIMBAP_CONSOLE_STDERR\t%s\t%s\n' "power-$label" "$line"
+            count=$((count + 1))
+        done < "/run/power-$label.err"
+        return 1
+    fi
+    data_guest "kept-$label" "media redoxprobe sum" "REDOXPROBE SUM PASS sha256=$digest" "$@" || return 1
+    /bin/kimbap-stamp KIMBAP_POWER_READY "$label" "$transition"
+}
+
+# What the machine that collects the report wants from this boot, in two words:
+# the checks to run (all, power or none) and what to do afterwards (poweroff,
+# reboot or stay).
+ask_for_plan() {
+    checks=all
+    transition=stay
+    case " $cmdline " in
+        *" kimbap.upload=http://"*) ;;
+        *) return 0 ;;
+    esac
+    url=${cmdline#*kimbap.upload=}
+    start_uplink &&
+        /bin/busybox timeout 10 /bin/busybox wget -q -O /run/kimbap-plan "${url%% *}" 2> /dev/null || return 0
+    read -r checks transition < /run/kimbap-plan || :
+    /bin/kimbap-stamp KIMBAP_PLAN "$checks" "$transition"
+}
+
 phase1() {
     /bin/kimbap-stamp KIMBAP_INIT_READY
     if [ -c /dev/kvm ]; then
@@ -303,7 +374,10 @@ phase1() {
     if [ -f /lib/kimbap/kumo-esp.img ]; then
         launch_kumo sandboxed || launch_kumo unsandboxed --disable-sandbox || :
     fi
-    if [ -f /lib/kimbap/console/serve.img ]; then
+    /bin/kimbap-stamp KIMBAP_BOOT_ID "$(/bin/busybox cat /proc/sys/kernel/random/boot_id)"
+    [ -f /lib/kimbap/console/serve.img ] || return 0
+    ask_for_plan
+    if [ "$checks" = all ]; then
         launch_console sandboxed || launch_console unsandboxed --disable-sandbox || :
         launch_data sandboxed || launch_data unsandboxed --disable-sandbox || :
         /bin/busybox rm -f /run/kumo-data.img
@@ -317,6 +391,12 @@ phase1() {
                 ;;
         esac
     fi
+    case "$transition" in
+        poweroff|reboot)
+            launch_power "$transition" sandboxed || launch_power "$transition" unsandboxed --disable-sandbox || :
+            /bin/busybox rm -f /run/kumo-data.img
+            ;;
+    esac
 }
 
 phase1 > "$timings" 2>&1 || :
@@ -336,3 +416,13 @@ case " $cmdline " in
         exec /bin/busybox poweroff -f
         ;;
 esac
+
+# PID 1 ends the host's processes, syncs, and does it.
+if [ -f /run/kimbap-transition ]; then
+    read -r transition < /run/kimbap-transition
+    /bin/kimbap-stamp KIMBAP_TRANSITION host "$transition handed to PID 1"
+    case "$transition" in
+        poweroff) /bin/busybox kill -TERM 1 ;;
+        reboot) /bin/busybox kill -INT 1 ;;
+    esac
+fi

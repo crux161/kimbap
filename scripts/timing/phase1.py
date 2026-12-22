@@ -17,6 +17,12 @@ network checks (host/tools/kimbap-console.c and kimbap-net.c) must pass too. The
 routed check needs an echo server on this machine, which the nuc lane runs one
 port above the receiver. The run counts only if that server saw the transfer
 come from the NUC's address.
+
+The nuc lane's --cycles N adds N boots in which KUMO asks, over Baton, to switch
+the whole machine off or to reboot it, in turn. Each boot asks this machine which
+(`GET` on the report's address), has KUMO write 64 MiB first, and checks them again
+before PID 1 acts. The boot after it is the proof: AMT must find the NUC off, or a
+report with a new boot ID must arrive without AMT doing anything.
 """
 
 import argparse
@@ -38,6 +44,9 @@ from pathlib import Path
 GATE_RUNS = 10
 GATE_P95_SECONDS = 0.750
 PHASE2_LIMIT_SECONDS = 30.0
+GATE_CYCLES = 10  # of each kind
+POWER_OFF_SECONDS = 12.0  # from a report to the NUC being off
+REBOOT_SECONDS = 180.0  # from a report to the next boot asking for its plan
 ROUTE_BYTES = 4 << 20  # what launch_route in host/initramfs/startup sends
 NIJIGUMO_BANNER = "NIJIGUMO Boot Loader"
 FIELDS = [
@@ -156,6 +165,55 @@ def parse(path, phase=1, console=False):
     return row
 
 
+def parse_cycle(path, transition):
+    """One boot of the power cycles: its boot ID, and what is wrong with it."""
+    marks = {}
+    for raw in path.read_text(errors="replace").splitlines():
+        fields = raw.replace("\r", "").split("\t")
+        if fields[:1] == ["phase1"] and len(fields) > 3 and fields[1].startswith("KIMBAP_"):
+            marks.setdefault(fields[1], []).append(fields[3:])
+    boot = marks.get("KIMBAP_BOOT_ID", [[""]])[0][0]
+    row = parse(path, 2)
+    if not boot or not row["ok"]:
+        return boot, row["failure"] or "no boot ID"
+    if transition == "stay":
+        return boot, ""
+    if ["sandboxed", transition] not in marks.get("KIMBAP_POWER_READY", []):
+        failed = marks.get("KIMBAP_POWER_FAILED") or marks.get("KIMBAP_CONSOLE_FAILED") or [["no KIMBAP_POWER_READY"]]
+        return boot, " ".join(failed[0])
+    # crosvm ends with 0 after a power-off. Its source maps a reset to 32; the NUC has shown 0.
+    status = [mark[1] for mark in marks.get("KIMBAP_CONSOLE_EXIT", []) if mark[0] == "power-sandboxed"]
+    if len(status) != 1 or status[0] not in (("0",) if transition == "poweroff" else ("0", "32")):
+        return boot, f"crosvm status {status}"
+    return boot, ""
+
+
+def summarize_cycles(boots, out):
+    """`boots` are the power boots and the one after the last, in order."""
+    rows, passed = [], {"poweroff": 0, "reboot": 0}
+    for this, after in zip(boots, boots[1:]):
+        boot, failure = parse_cycle(this["path"], this["transition"]) if this["path"] else ("", "no report")
+        next_boot = parse_cycle(after["path"], "stay")[0] if after["path"] else ""
+        expected = "power on" if this["transition"] == "poweroff" else "none"
+        if not failure and after["action"] != expected:
+            failure = f"AMT action before the next boot: {after['action']}, not {expected}"
+        if not failure and (not next_boot or next_boot == boot):
+            failure = f"next boot ID {next_boot or 'missing'}"
+        passed[this["transition"]] += not failure
+        rows.append({"cycle": len(rows) + 1, "transition": this["transition"], "boot_id": boot,
+                     "next_action": after["action"], "next_boot_id": next_boot,
+                     "seconds_to_next": round(after["asked"] - this["received"], 1)
+                     if after["asked"] and this["received"] else None, "failure": failure})
+        if failure:
+            print(f"FAILED cycle {len(rows):02d} ({this['transition']}): {failure}")
+    count = {kind: sum(row["transition"] == kind for row in rows) for kind in passed}
+    good = all(passed[kind] == count[kind] >= GATE_CYCLES for kind in passed)
+    (out / "cycles.json").write_text(json.dumps({"pass": good, "cycles": rows}, indent=2) + "\n")
+    print(f"Power cycle gate {'PASS' if good else 'FAIL'}: " + ", ".join(
+        f"{passed[kind]}/{count[kind]} {kind}" for kind in passed) + f" (need {GATE_CYCLES} of each)")
+    return good
+
+
 def percentile(values, fraction):
     """Nearest-rank percentile, so the reported value is an observed run."""
     ordered = sorted(values)
@@ -266,7 +324,7 @@ def run_nuc(args):
     host, so every start is cold and skips the firmware boot menu. The first
     report after each cycle is that run; later uploads from the same boot are
     ignored. The PXE server stops after the last run, leaving the NUC at its
-    console shell.
+    console shell. Power cycles come after the runs; see the top of this file.
     """
     out = args.out
     reports = out / "runs"
@@ -278,12 +336,37 @@ def run_nuc(args):
     token = args.token_file.read_text().strip()
     host, port = args.listen.rsplit(":", 1)
     amt = amt_session(args)
+    # Every boot of this session, in order.
+    boots = [{"checks": "all", "transition": "stay"} for _ in range(args.runs)]
+    boots += [{"checks": "power", "transition": ("poweroff", "reboot")[n % 2]} for n in range(args.cycles)]
+    if args.cycles:
+        boots.append({"checks": "none", "transition": "stay"})
+    for number, boot in enumerate(boots, 1):
+        boot.update(name=f"run-{number:02d}" if boot["checks"] == "all" else f"cycle-{number - args.runs:02d}",
+                    path=None, asked=None, received=None, action="none")
     state = {"awaiting": 0, "received": []}
     arrived = threading.Condition()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
+
+        def do_GET(self):
+            """A boot asks what it should do."""
+            run = state["awaiting"]
+            if self.path != f"/report/{token}" or not run:
+                self.send_response(404)
+                self.end_headers()
+                return
+            boot = boots[run - 1]
+            with arrived:
+                boot["asked"] = boot["asked"] or time.time()
+                arrived.notify_all()
+            plan = f"{boot['checks']} {boot['transition']}\n".encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(plan)))
+            self.end_headers()
+            self.wfile.write(plan)
 
         def do_POST(self):
             if self.path != f"/report/{token}":
@@ -294,12 +377,17 @@ def run_nuc(args):
             with arrived:
                 run = state["awaiting"]
                 if run:
-                    (reports / f"run-{run:02d}.log").write_bytes(data)
+                    boot = boots[run - 1]
+                    boot["path"], boot["received"] = reports / f"{boot['name']}.log", time.time()
+                    boot["path"].write_bytes(data)
                     state["received"].append({"run": run, "received": time.time(), "client": self.client_address[0]})
                     state["awaiting"] = 0
                     arrived.notify_all()
             if run:
-                print(f"run {run:02d}: report from {self.client_address[0]} ({len(data)} bytes)", flush=True)
+                print(f"{boot['name']}: report from {self.client_address[0]} ({len(data)} bytes)", flush=True)
+                if boot["transition"] == "reboot":
+                    # The NUC reboots by itself once it has this answer, and must find PXE again.
+                    amt.force_pxe_next_boot()
             self.send_response(200)
             self.send_header("Content-Length", "3")
             self.end_headers()
@@ -327,24 +415,35 @@ def run_nuc(args):
     cycles = []
     with (out / "pxe.log").open("wb") as log:
         pxe = subprocess.Popen([str(args.pxehost)], env=environment, stdout=log, stderr=subprocess.STDOUT)
-    print(f"Serving {args.image} ({sha256(args.image)}) for {args.runs} AMT cold boots.", flush=True)
+    print(f"Serving {args.image} ({sha256(args.image)}) for {len(boots)} boots.", flush=True)
     try:
-        for run in range(1, args.runs + 1):
+        for run, boot in enumerate(boots, 1):
+            before = boots[run - 2]["transition"] if run > 1 else "stay"
             if pxe.poll() is not None:
                 sys.exit(f"PXE server exited with {pxe.returncode}; see {out / 'pxe.log'}")
             with arrived:
                 state["awaiting"] = run
-            amt.force_pxe_next_boot()
-            action = amt.cold_boot()
-            cycles.append({"run": run, "requested": time.time(), "action": action})
-            print(f"run {run:02d}: AMT {action} with Force PXE", flush=True)
+            if before == "reboot":
+                with arrived:
+                    alone = arrived.wait_for(lambda: boot["asked"], timeout=REBOOT_SECONDS)
+                print(f"{boot['name']}: " + ("the NUC rebooted by itself" if alone else
+                                             f"no sign of the NUC {REBOOT_SECONDS:g} s after its reboot"), flush=True)
+            if before != "reboot" or not alone:
+                amt.force_pxe_next_boot()
+                boot["action"] = amt.cold_boot()
+                print(f"{boot['name']}: AMT {boot['action']} with Force PXE", flush=True)
+            cycles.append({"boot": boot["name"], "requested": time.time(), "action": boot["action"]})
             with arrived:
                 if not arrived.wait_for(lambda: state["awaiting"] == 0, timeout=args.boot_timeout):
                     state["awaiting"] = 0
-                    print(f"run {run:02d}: no report within {args.boot_timeout:g} s; stopping.", flush=True)
+                    print(f"{boot['name']}: no report within {args.boot_timeout:g} s; stopping.", flush=True)
                     break
+            if boot["action"] != {"stay": boot["action"], "poweroff": "power on", "reboot": "none"}[before]:
+                print(f"{boot['name']}: the {before} before it did not happen; stopping.", flush=True)
+                break
             # Let the uploaded boot settle before the next power cycle.
-            time.sleep(args.settle)
+            time.sleep(POWER_OFF_SECONDS if boot["transition"] == "poweroff" else
+                       0 if boot["transition"] == "reboot" else args.settle)
     finally:
         pxe.send_signal(signal.SIGINT)
         try:
@@ -360,8 +459,12 @@ def run_nuc(args):
                    started=started, finished=time.time(), cycles=cycles, reports=state["received"], echoes=echoes)
     if not state["received"]:
         sys.exit("No reports arrived.")
-    passed = summarize(sorted(reports.glob("run-*.log")), out, args.phase, args.console)
-    for report in state["received"] if args.console else ():
+    passed = True
+    if args.runs:
+        passed = summarize(sorted(reports.glob("run-*.log")), out, args.phase, args.console)
+    if args.cycles:
+        passed = summarize_cycles(boots[args.runs:run], out) and passed
+    for report in state["received"][:args.runs] if args.console else ():
         # The guest checks the bytes; this end checks who it appears to be.
         seen = [e for e in echoes if e["run"] == report["run"] and e["bytes"] == ROUTE_BYTES]
         if not seen or any(e["client"] != report["client"] for e in seen):
@@ -399,6 +502,7 @@ def main():
     nuc.add_argument("--listen", required=True, help="receiver IPv4:port from the image's upload URL")
     nuc.add_argument("--pxehost", type=Path, required=True)
     nuc.add_argument("--runs", type=int, default=GATE_RUNS)
+    nuc.add_argument("--cycles", type=int, default=0, help="boots that end in a power-off or a reboot, in turn")
     nuc.add_argument("--boot-timeout", type=float, default=240)
     nuc.add_argument("--settle", type=float, default=5)
     nuc.add_argument("--out", type=Path, required=True)

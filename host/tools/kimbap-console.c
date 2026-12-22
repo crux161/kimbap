@@ -1,14 +1,15 @@
 // Drive a serving KUMO guest's console: COM1 through a VMM's stdin and stdout,
 // or virtio-console through a host PTY.
 //
-//   kimbap-console [-p FILE] [-x STEP LINE OUTPUT]... LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]
+//   kimbap-console [-e] [-p FILE] [-x STEP LINE OUTPUT]... LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]
 //
 // Starts COMMAND with pipes on stdin and stdout, logs in as root, runs a
 // command, leaves the guest idle for HOLD_SECONDS, then runs it again. The
 // guest's uptime is read on both sides of the idle time and compared with
 // CLOCK_BOOTTIME. SOCKET is crosvm's control socket for a clean stop.
 //
-// With -x, the guest runs each LINE instead, and must print OUTPUT.
+// With -x, the guest runs each LINE instead, and must print OUTPUT. With -e as
+// well, the last LINE must end the guest: nothing stops COMMAND for 10 s.
 //
 // With -p, all of that happens on a PTY, whose path replaces each "@PTY@" in
 // ARG, and COM1 is only read. The guest must then print its /media/DISK/DATA.TXT
@@ -57,6 +58,7 @@ static struct console pty = { .marker = "KIMBAP_CONSOLE_PTY", .from_guest = -1 }
 static struct console *terminal = &com1;  // where the checks type and read
 static const char *label;
 static bool quiet;       // do not print guest lines
+static bool ends;        // the guest ends by itself
 static bool pty_unread;  // leave the PTY alone, as an absent user would
 
 static struct { const char *step, *line, *output; } runs[8];
@@ -247,6 +249,10 @@ static const char *run_checks(const char *password, double hold, const char *tex
     STEP("password-not-echoed", !strstr(com1.seen, password) && !strstr(pty.seen, password));
     for (int i = 0; i < run_count; i++)
         STEP(runs[i].step, expect(runs[i].output, type(runs[i].line), 120));
+    if (ends) {
+        idle(10);
+        STEP("ended", com1.closed);
+    }
     if (run_count)
         return crash_report();
     STEP("echo", echo_round_trip("kimbap-before-idle"));
@@ -363,6 +369,11 @@ int main(int argc, char **argv)
     char path[64], *wanted = NULL;
     int in[2], out[2], status;
 
+    if (argc > 1 && strcmp(argv[1], "-e") == 0) {
+        ends = true;
+        argc--;
+        argv++;
+    }
     if (argc > 2 && strcmp(argv[1], "-p") == 0) {
         wanted = read_file(argv[2]);
         pty.from_guest = pty.to_guest = open_pty(path, sizeof(path));
@@ -382,7 +393,7 @@ int main(int argc, char **argv)
         argv += 4;
     }
     if (argc < 6) {
-        fprintf(stderr, "usage: kimbap-console [-p FILE] [-x STEP LINE OUTPUT]... LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]\n");
+        fprintf(stderr, "usage: kimbap-console [-e] [-p FILE] [-x STEP LINE OUTPUT]... LABEL PASSWORD_FILE HOLD_SECONDS SOCKET|- COMMAND [ARG...]\n");
         return 2;
     }
     label = argv[1];

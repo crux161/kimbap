@@ -4,7 +4,7 @@
   build  Make a throwaway root password under --out (never printed), build KUMO's amd64
          image with it through KUMO_SHADOW, keep that staged ESP and a serving disk (serve.img,
          for KUMO_CONSOLE host images) under --out, and rebuild the normal image so the test account never reaches kumo-esp or the appliance.
-  test   Boot seven guests under QEMU at once. `serve` carries `options = kumo.serve`: it must
+  test   Boot eight guests under QEMU at once. `serve` carries `options = kumo.serve`: it must
          reach the login prompt, take a login and run commands, hold idle for --hold
          seconds, then still answer. `halt` has no option: it must still print the Phase 2
          marker, so the Phase 2 gate keeps its meaning. `disk` adds a FAT32 data disk: KUMO
@@ -17,10 +17,12 @@
          byte for byte, with no kernel log in between. COM1 must share the session, and must
          keep working while the host leaves the virtio console unread. `net` adds a network
          device: KUMO must lease an address, look a name up and have 1 MiB echoed back exactly
-         by kumo-peer.py within 15 s.
+         by kumo-peer.py within 15 s. `power` writes the pattern to a RedoxFS disk and types
+         `reboot`: KUMO must stop the disk, come up again and still report the pattern's
+         SHA-256. Then `poweroff` must end QEMU.
 
-Needs build/kumo-patches/0001 to 0009 applied to vendor/kumo, and mtools. Exit status 0 means
-every check passed. Transcripts land in --out/{serve,halt,disk,rodisk,data,data-after,vcon,net}.log;
+Needs build/kumo-patches/0001 to 0010 applied to vendor/kumo, and mtools. Exit status 0 means
+every check passed. Transcripts land in --out/{serve,halt,disk,rodisk,data,data-after,vcon,net,power}.log;
 vcon's COM1 is in vcon-com1.log.
 """
 import argparse
@@ -220,10 +222,11 @@ class Stream:
     def __init__(self):
         self.sock, self.theirs = socket.socketpair()
         self.data, self.paused = b"", False
+        self.past = b""  # the transcript of earlier boots
 
 
 class Guest:
-    def __init__(self, name, staged, options, out, work, extra=(), virtio_console=False):
+    def __init__(self, name, staged, options, out, work, extra=(), virtio_console=False, may_reboot=False):
         tree, disk, varstore = work / "esp", work / "esp.img", work / "vars.fd"
         make_disk(staged, options, tree, disk)
         code, template = next((pair for pair in FIRMWARE if pair[0].is_file()), (None, None))
@@ -243,8 +246,8 @@ class Guest:
         self.streams = list(self.logs.values())
         self.qemu = subprocess.Popen([
             "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "1088", "-smp", "1",
-            "-display", "none", "-vga", "std", "-no-reboot", "-monitor", "none", "-nic", "none",
-            "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={code}",
+            "-display", "none", "-vga", "std", *(() if may_reboot else ("-no-reboot",)), "-monitor", "none",
+            "-nic", "none", "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={code}",
             "-drive", f"if=pflash,format=raw,unit=1,file={varstore}",
             "-drive", f"if=none,id=esp,format=raw,readonly=on,file={disk}",
             "-device", "virtio-blk-pci,drive=esp,disable-legacy=on,bootindex=1",
@@ -293,7 +296,7 @@ class Guest:
         self.qemu.wait()
         for path, stream in self.logs.items():
             stream.sock.close()
-            path.write_bytes(stream.data)
+            path.write_bytes(stream.past + stream.data)
 
 
 def login(guest, password):
@@ -457,6 +460,41 @@ def data_checks(command, name, digest):
     return checks
 
 
+def power_checks(seed, digest):
+    def checks(guest, password, hold):
+        yield from login(guest, password)
+        yield "RedoxFS disk mounted", guest.wait(b"redoxfsd: serving", 20)
+        yield from probe(guest, f"fill {seed}", "FILL", digest)
+        yield "power-off and reset found in ACPI", b"ACPI POWER         Check     S5 type" in guest.data
+        for line, action in (("reboot", b"rebooting: reset register"), ("poweroff", b"shutting down: ACPI S5")):
+            start = guest.send(line)
+            yield f"{line} reaches the kernel", guest.wait(action, 20, start)
+            stopped = guest.data.find(b"power: /dev/disk5s1 flushed and stopped", start)
+            yield "after the disk was stopped", 0 <= stopped < guest.data.find(action, start)
+            if line == "reboot":
+                seen = guest.data.find(action, start)
+                guest.com1.past, guest.com1.data = guest.data[:seen], guest.data[seen:]
+                yield from login(guest, password)
+                yield "RedoxFS disk mounted after the reboot", guest.wait(b"redoxfsd: serving", 20)
+                yield from probe(guest, "sum", "SUM", digest)
+        guest.quiet(0.2)
+        try:
+            yield "QEMU ended by itself", guest.qemu.wait(10) == 0
+        except subprocess.TimeoutExpired:
+            yield "QEMU ended by itself", False
+        yield "no crash report", not any(mark in guest.com1.data for mark in CRASHES)
+    return checks
+
+
+def power_lane(keep, password, args):
+    seed = secrets.randbits(64)
+    with tempfile.TemporaryDirectory() as temp:
+        disk = Path(temp) / "disk.img"
+        shutil.copyfile(keep / "redox.img", disk)
+        return lane("power", keep / "esp", "kumo.serve", power_checks(seed, pattern_digest(seed)), password, args,
+                    lambda work: (redox_disk(disk), None), may_reboot=True)
+
+
 def data_lane(keep, password, args):
     seed = secrets.randbits(64)
     digest = pattern_digest(seed)
@@ -476,10 +514,10 @@ def data_lane(keep, password, args):
                     lambda work: (redox_disk(after), None))
 
 
-def lane(name, staged, options, checks, password, args, prepare=None, virtio_console=False):
+def lane(name, staged, options, checks, password, args, prepare=None, virtio_console=False, may_reboot=False):
     with tempfile.TemporaryDirectory() as temp:
         extra, text = prepare(Path(temp)) if prepare else ((), None)
-        guest = Guest(name, staged, options, args.out, Path(temp), extra, virtio_console)
+        guest = Guest(name, staged, options, args.out, Path(temp), extra, virtio_console, may_reboot)
         guest.text = text
         lines = []
         try:
@@ -511,7 +549,8 @@ def test(args):
                 pool.submit(lane, "vcon", keep / "esp", "kumo.serve", vcon_checks, password, args,
                             lambda work: fat_disk(work, "readonly=off"), True),
                 pool.submit(lane, "net", keep / "esp", "kumo.serve", net_checks, password, args, net_disk),
-                pool.submit(data_lane, keep, password, args)]
+                pool.submit(data_lane, keep, password, args),
+                pool.submit(power_lane, keep, password, args)]
         ok = all([run.result() for run in runs])
     print("console PASS" if ok else "console FAIL")
     return 0 if ok else 1

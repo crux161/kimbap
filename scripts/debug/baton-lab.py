@@ -8,7 +8,8 @@ Run it as root in the builder. The kernel under the containers needs vhost-vsock
 
 The first part needs no VM: this script takes the VMM's place at /dev/vhost-vsock and is the guest
 too, so it can have any CID and send anything. The second boots the image that
-`kumo-console.py build` made, under QEMU with the same kernel device, and runs KUMO's `baton check`.
+`kumo-console.py build` made, under QEMU with the same kernel device, and runs KUMO's `baton check`,
+`poweroff` and `reboot`, the last also against hosts that refuse or go silent halfway.
 Vsock ports belong to the whole kernel, so only one copy of this can run at a time.
 """
 import ctypes
@@ -194,16 +195,27 @@ class Stream:
 # --- the daemon ---
 
 class Daemon:
-    def __init__(self, binary, *options, cid=CID):
-        self.process = subprocess.Popen([binary, *options, str(cid), "lab", "/bin/cat"], stdin=subprocess.PIPE,
+    def __init__(self, binary, *options, cid=CID, command=("/bin/cat",)):
+        self.process = subprocess.Popen([binary, *options, str(cid), "lab", *command], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, text=True)
         self.lines = []
         self.first = self.process.stdout.readline()
         threading.Thread(target=lambda: self.lines.extend(self.process.stdout), daemon=True).start()
 
+    def service(self):
+        """The unprivileged child."""
+        children = Path(f"/proc/{self.process.pid}/task/{self.process.pid}/children").read_text().split()
+        return next(int(p) for p in children if Path(f"/proc/{p}/comm").read_text().startswith("kimbap-baton"))
+
+    def log(self):
+        return "".join(self.lines)
+
     def stop(self):
         self.process.stdin.close()
-        code = self.process.wait(10)
+        return self.ended()
+
+    def ended(self):
+        code = self.process.wait(15)
         time.sleep(0.1)
         return code
 
@@ -216,10 +228,85 @@ def reply(op, ident, body=b"", status=0):
     return struct.pack("<IHHIHH", 12 + len(body), 1, op, ident, status, 1) + body
 
 
+def vectors():
+    return [line.split() for line in VECTORS.read_text().splitlines() if line[0] != "#"]
+
+
+def transition_checks(binary, hasty, work):
+    """`hasty` is the same program with limits of 1 s."""
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip().replace("-", "")
+    guest, off, reboot = Guest(CID), 3, 4
+
+    def ask(op, ident, step):
+        """One step on a connection of its own; returns the reply's status, or None."""
+        stream = guest.connect()
+        if not stream.opened():
+            return None
+        stream.send(request(op, ident, struct.pack("<HH", step, 0)))
+        frame = stream.frame()
+        stream.end()
+        return struct.unpack("<IHHIHH", frame[:16])[4] if len(frame) >= 16 else None
+
+    prepare, commit, cancel = 1, 2, 3
+    daemon = Daemon(binary, "-t", "-")
+    lines = vectors()
+    for name, asked, wanted in lines[lines.index(["transitions"]) + 1:]:
+        stream = guest.connect()  # a transition outlives the connection it began on
+        stream.opened()
+        stream.send(bytes.fromhex(asked))
+        check(f"vector {name}", stream.frame() == bytes.fromhex(wanted.replace("{boot}", boot)))
+        stream.end()
+    check("a committed reboot exits with 41 once the guest ends", daemon.stop() == 41)
+    steps = [line.split("\t")[-1].strip() for line in daemon.lines if "KIMBAP_TRANSITION" in line]
+    check(f"and each step is recorded once: {', '.join(steps)}", steps == [
+        "poweroff prepared", "poweroff cancelled", "reboot prepared", "reboot committed", "reboot guest ended"])
+
+    daemon = Daemon(hasty, "-t", "-")
+    ok = ask(off, 1, prepare) == 0
+    time.sleep(0.6)
+    ok &= ask(off, 1, prepare) == 0  # must not extend the time
+    time.sleep(0.6)
+    check("a prepare without a commit expires, and repeating it gains no time", ok and ask(off, 1, commit) == 7)
+    check("then the guest still runs, and may try again", daemon.process.poll() is None and ask(reboot, 2, prepare) == 0)
+    check("a guest that ends before its commit starts nothing", daemon.stop() == 0)
+    check("both are recorded", "poweroff expired: the guest did not commit" in daemon.log()
+          and "reboot dropped: the guest ended without committing" in daemon.log())
+
+    daemon = Daemon(hasty, "-t", "-")
+    ok, begin = ask(off, 1, prepare) == 0 and ask(off, 1, commit) == 0, time.monotonic()
+    time.sleep(0.5)
+    ok &= ask(off, 1, commit) == 0  # must not extend the time either
+    check("a VMM that outlives the commit is stopped", ok and daemon.ended() == 40 and
+          0.9 < time.monotonic() - begin < 1.5 and "poweroff guest did not end: stopping it" in daemon.log())
+
+    # A VMM that ignores SIGTERM: stopped over its control socket, or killed.
+    pid, stopped = work / "pid", work / "stopped"
+    stubborn = ("/bin/sh", "-c", f"trap '' TERM; echo $$ > {pid}; exec cat")
+    crosvm = Path("/bin/crosvm")
+    crosvm.write_text(f'#!/bin/sh\necho "$@" > {stopped}\nkill -9 $(cat {pid})\n')
+    crosvm.chmod(0o755)
+    daemon = Daemon(hasty, "-t", "/run/lab.sock", command=stubborn)
+    ok, begin = ask(off, 1, prepare) == 0 and ask(off, 1, commit) == 0, time.monotonic()
+    check("through its control socket first", ok and daemon.ended() == 40 and time.monotonic() - begin < 1.5
+          and stopped.read_text() == "--no-syslog stop /run/lab.sock\n")
+    crosvm.unlink()
+    daemon = Daemon(hasty, "-t", "-", command=stubborn)
+    ok, begin = ask(reboot, 1, prepare) == 0 and ask(reboot, 1, commit) == 0, time.monotonic()
+    check("and killed at last", ok and daemon.ended() == 41 and 5.5 < time.monotonic() - begin < 7)
+
+    daemon = Daemon(hasty, "-t", "-")
+    ok = ask(off, 1, prepare) == 0
+    os.kill(daemon.service(), 9)
+    time.sleep(0.3)
+    check("if the service dies, the guest runs on", ok and daemon.process.poll() is None and daemon.stop() == 1)
+    guest.close()
+
+
 def protocol_checks(binary, work):
     kumo = ROOT / "vendor/kumo/userland/baton/src/vectors.txt"
     check("KUMO's copy of the vectors is the same", kumo.read_text() == VECTORS.read_text())
-    lines = [line.split() for line in VECTORS.read_text().splitlines() if line[0] != "#"]
+    lines = vectors()
+    lines = lines[:lines.index(["transitions"])]
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     state = work / "state"
     state.write_bytes(bytes.fromhex(lines[0][1]))
@@ -228,9 +315,7 @@ def protocol_checks(binary, work):
 
     daemon = Daemon(binary, "-n", str(state))
     check("the daemon names this boot", f"cid {CID} port {PORT} boot {boot}" in daemon.first)
-    service = next(p for p in Path(f"/proc/{daemon.process.pid}/task/{daemon.process.pid}/children").read_text().split()
-                   if b"cat" not in Path(f"/proc/{p}/comm").read_bytes())
-    status = Path(f"/proc/{service}/status").read_text()
+    status = Path(f"/proc/{daemon.service()}/status").read_text()
     check("the service has no privileges", all(line in status for line in (
         "Uid:\t4050\t4050\t4050\t4050", "Gid:\t4050\t4050\t4050\t4050", "CapEff:\t0000000000000000",
         "CapPrm:\t0000000000000000", "NoNewPrivs:\t1")) and "Groups:\t \n" in status)
@@ -319,6 +404,17 @@ def protocol_checks(binary, work):
 
 # --- KUMO ---
 
+def answer(status, body=b""):
+    """Take one request with a 4-byte step or nothing, and answer it like that."""
+    def behave(peer):
+        head = peer.recv(16)
+        size, _, op, ident, _, _ = struct.unpack("<IHHIHH", head)
+        if size > 12:
+            peer.recv(size - 12)
+        peer.send(reply(op, ident, body, status))
+    return behave
+
+
 def bad_host(listener):
     """Hosts that break the rules, one after another; KUMO connects once for each."""
     def requested(peer):
@@ -333,6 +429,10 @@ def bad_host(listener):
         lambda peer: peer.send(struct.pack("<I", 1 << 30) + bytes(100)),  # a length no frame has
         lambda peer: (requested(peer), peer.send(reply(1, 1, bytes(32))[:30]), peer.close()),  # half a reply
         lambda peer: peer.send(reply(1, requested(peer), struct.pack("<HHIQ16x", 2, 3, 4096, 1 << 63))),
+        # `reboot` twice: refused, and then agreed but never confirmed.
+        answer(0, struct.pack("<HHIQ16x", 1, 1, 4096, 0x3E)), answer(6),
+        answer(0, struct.pack("<HHIQ16x", 1, 1, 4096, 0x3E)), answer(0, struct.pack("<I", 30000)),
+        lambda peer: peer.close(), lambda peer: peer.close(),
     ):
         peer, _ = listener.accept()
         held.append(peer)
@@ -340,14 +440,14 @@ def bad_host(listener):
     listener.close()
 
 
-def kumo_run(work, name, wrapper, console, steps, shown):
+def kumo_run(work, name, wrapper, console, steps, shown, code=0, ends=False):
     """Boot KUMO with the socket device and run `steps` in its shell."""
     images = ROOT / "out/kumo-console"
     keep = images / (images / "current").read_text().strip()
     firmware = Path("/usr/share/OVMF")
     variables = work / f"{name}.fd"
     variables.write_bytes((firmware / "OVMF_VARS_4M.fd").read_bytes())
-    command = [*wrapper, console]
+    command = [*wrapper, console, *(["-e"] if ends else [])]
     for step in steps:
         command += ["-x", *step]
     # Two possible CPUs make QEMU keep x86's memory order on an Arm host, which the kernel's
@@ -362,9 +462,9 @@ def kumo_run(work, name, wrapper, console, steps, shown):
     run = subprocess.run(command, capture_output=True, timeout=120)
     text = run.stdout.decode(errors="replace")
     for line in text.splitlines():
-        if any(mark in line for mark in ("baton: ", "KIMBAP_BATON", "_FAILED", "socket device")) and "proc koid" not in line:
+        if any(mark in line for mark in ("baton: ", "power: ", "KIMBAP_BATON", "KIMBAP_TRANSITION", "_FAILED", "socket device")) and "proc koid" not in line:
             print("   ", line.split("\t", 1)[-1][:150])
-    if not check(shown, run.returncode == 0):
+    if not check(shown, run.returncode == code):
         print(text[-3000:], run.stderr.decode(errors="replace")[-1500:])
 
 
@@ -380,7 +480,13 @@ def kumo_checks(daemon, console, work):
         ("check", "baton check", "baton: check PASS"),
         ("again", "baton caps", f"baton: host boot {boot}"),
         ("usage", "baton reboot", "baton: usage: baton [caps|net|check]"),
-    ), "KUMO's baton commands, `check` among them")
+        ("alone", "poweroff", "power: the host does not offer this; only this VM ends"),
+    ), "KUMO's baton commands, `check` among them, and `poweroff` for the VM alone", ends=True)
+    kumo_run(work, "whole", [daemon, "-t", "-", str(CID), "whole"], console, (
+        ("check", "baton check", "baton: check PASS"),
+        ("typed", "baton power commit reboot 1", "baton: usage: baton [caps|net|check]"),
+        ("reboot", "reboot", "baton: the host takes over the reboot"),
+    ), "`reboot` takes the host along", 41, ends=True)
 
     listener = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
     listener.bind((2, PORT))
@@ -392,17 +498,20 @@ def kumo_checks(daemon, console, work):
         ("length", "baton caps", "baton: the host's answer makes no sense"),
         ("half", "baton caps", "baton: the host closed the connection"),
         ("later", "baton check", "baton: FAIL the host speaks this version"),
+        ("busy", "reboot", "power: the host did not agree; power command refused"),
+        ("unconfirmed", "reboot", "power: the host did not confirm; KUMO keeps running without its disks"),
         ("nobody", "baton check", "baton: check FAIL"),
-    ), "KUMO says what is wrong with a host that breaks the rules")
+    ), "KUMO says what is wrong with a host that breaks the rules, and survives it")
 
 
 def main():
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         tools = []
-        for tool in ("kimbap-baton", "kimbap-console"):
-            tools.append(str(work / tool))
-            native = subprocess.run(["cc", "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-o", tools[-1],
+        for tool, name, options in (("kimbap-baton", "kimbap-baton", []), ("kimbap-console", "kimbap-console", []),
+                                    ("kimbap-baton", "kimbap-baton-1s", ["-DCOMMIT_LIMIT=1", "-DEXIT_LIMIT=1"])):
+            tools.append(str(work / name))
+            native = subprocess.run(["cc", "-static", "-O2", "-Wall", "-Wextra", "-Werror", *options, "-o", tools[-1],
                                      str(ROOT / f"host/tools/{tool}.c")])
             native.check_returncode()
         os.makedirs("/var/empty", exist_ok=True)
@@ -410,8 +519,9 @@ def main():
             minor = next(int(line.split()[0]) for line in open("/proc/misc") if "vhost-vsock" in line)
             os.mknod("/dev/vhost-vsock", 0o20600, os.makedev(10, minor))
         protocol_checks(tools[0], work)
+        transition_checks(tools[0], tools[2], work)
         if "--no-kumo" not in sys.argv:
-            kumo_checks(*tools, work)
+            kumo_checks(*tools[:2], work)
     print("baton lab FAIL" if failures else "baton lab PASS")
     return bool(failures)
 
