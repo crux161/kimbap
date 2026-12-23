@@ -4,7 +4,7 @@ Written 2026-12-19, updated the same day after KUMO first light, the Phase 2 har
 
 ## KUMO is pinned, unpatched
 
-Since 2026-12-22 `vendor/kumo` is a plain commit on KUMO's trunk (`stable/hid-keyboard-shell`), and `build/kumo-patches` is gone. **The pin is `1d680e7c` (J992)**; the first unpatched one was `3765d026` (J988). KUMO took the twelve patches in unchanged, one commit each, as Limb r54 (J988). A last commit repaired KUMO's own two x86 smokes. The patch numbers used below mean these KUMO commits:
+Since 2026-12-22 `vendor/kumo` is a plain commit on KUMO's trunk (`stable/hid-keyboard-shell`), and `build/kumo-patches` is gone. **The pin is `e968dbb7` (J994)**; the first unpatched one was `3765d026` (J988). KUMO took the twelve patches in unchanged, one commit each, as Limb r54 (J988). A last commit repaired KUMO's own two x86 smokes. The patch numbers used below mean these KUMO commits:
 
 | Patch | KUMO commit | What it does |
 | --- | --- | --- |
@@ -21,12 +21,24 @@ Since 2026-12-22 `vendor/kumo` is a plain commit on KUMO's trunk (`stable/hid-ke
 | `0011` | `4e86038a` | finished processes give back their page tables and stack |
 | `0012` | `9d3c4b9e` | finished TCP connections are reused |
 
-J989 to J992 brought four things:
+J989 to J994 brought these changes:
 
 - `flock` conflicts again between two opens of one file (J989).
 - amd64 KUMO keeps the random seed and the boot options its loader found (J990). It is now seeded on the NUC; before, it refused every request for random numbers.
 - `vendor/kumo/lib/kumo-virtio/PROFILE.md` is the contract for the virtual machine that KUMO needs (J990). crosvm's options here must keep to it. `scripts/profile-smoke.py` in KUMO checks it on QEMU (J991).
 - When a virtio driver dies, KUMO resets the device before it reuses the memory they shared, and starts another driver (J992, rule V10).
+- KUMO no longer trusts status 0 alone after such a reset: queue 0 must be off too (J993, rule V4). See below for why.
+- arm64 KUMO runs the same disk, console and network drivers over virtio-mmio in QEMU (J994). On amd64 this only moved code that both buses share.
+
+**J994 on the NUC, 2026-12-22**, in one AMT session (same command as below, image `f4e86826…`, crosvm, host kernel and its configuration identical to J992's, all under the jailed crosvm):
+
+| Boots | Result |
+| --- | --- |
+| 3 cold boots with every check, driver restart included | 3 of 3. Sora 5.00 to 5.02 s after launch, KVM ready by 0.290 s |
+| 1 power-off and 1 reboot | both proven by the boot after them, with the 64 MiB intact |
+| 30 minutes of I/O | gate PASS, 314 rounds in 1,805 s, 11 lease renewals, guest RAM level at 103.3 MiB, a round 5.79 s median and 6.10 s max |
+
+So the stricter reset check accepts crosvm's good resets: 12 of 12 drivers were replaced. No reset failed in this run, so the case the check is for is still only simulated, in KUMO's `scripts/virtio-restart-smoke.py`.
 
 **J992 on the NUC, 2026-12-22**, in one AMT session (same command as below, image `b8ac4594…`, same crosvm and host kernel configuration, all under the jailed crosvm):
 
@@ -38,7 +50,7 @@ J989 to J992 brought four things:
 
 **The driver restart check** (`launch_restart` in `host/initramfs/startup`, marker `KIMBAP_RESTART_READY`) is new. In one guest with every device, `virtio-kill` kills the socket, network, disk and console drivers in turn, and each device must then work again: `baton check`, 4 MiB echoed, the 64 MiB pattern read back, and an answer on the new console. `virtio-kill` exists only in KUMO images built with `KUMO_REDOXPROBE=1`, which the test image is. `baton-lab.py` also restarts the socket driver.
 
-*crosvm can hide a failed reset.* At this pin a guest that writes 0 to the status register reads 0 back even if crosvm could not stop the device; only crosvm's stderr says `failed to reset`. KUMO then takes the reset as done. The check therefore fails on that line. It has not been seen; it was found by reading `virtio_pci_device.rs`.
+*crosvm can hide a failed reset.* At this pin a guest that writes 0 to the status register reads 0 back even if crosvm could not stop the device; only crosvm's stderr says `failed to reset`. crosvm clears `queue_enable` only when the reset worked, so since J993 KUMO reads that too and otherwise keeps the memory and starts no driver. It must read before it writes anything else: crosvm retries at the next register write, and that retry reports success without stopping the device. Look at this again whenever the crosvm pin moves. The restart check also fails on crosvm's message. A failed reset has not been seen; this was found by reading `virtio_pci_device.rs`.
 
 The first unpatched pin, J988, passed `make kumo-console`, `make kumo-debug` and `scripts/debug/baton-lab.py`, and its amd64 image builds from a clean clone.
 
