@@ -479,9 +479,11 @@ def kumo_checks(daemon, console, work):
         ("net", "baton net", "baton: uplink=no carrier=yes resolver-answered=no"),
         ("check", "baton check", "baton: check PASS"),
         ("again", "baton caps", f"baton: host boot {boot}"),
+        ("killed", "virtio-kill socket", "virtio-kill: drv-virtio-vsock runs again"),
+        ("replaced", "baton check", "baton: check PASS"),
         ("usage", "baton reboot", "baton: usage: baton [caps|net|check]"),
         ("alone", "poweroff", "power: the host does not offer this; only this VM ends"),
-    ), "KUMO's baton commands, `check` among them, and `poweroff` for the VM alone", ends=True)
+    ), "KUMO's baton commands, `check` again over a second socket driver, and `poweroff` for the VM alone", ends=True)
     kumo_run(work, "whole", [daemon, "-t", "-", str(CID), "whole"], console, (
         ("check", "baton check", "baton: check PASS"),
         ("typed", "baton power commit reboot 1", "baton: usage: baton [caps|net|check]"),

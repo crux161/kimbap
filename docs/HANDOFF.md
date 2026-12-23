@@ -4,7 +4,7 @@ Written 2026-12-19, updated the same day after KUMO first light, the Phase 2 har
 
 ## KUMO is pinned, unpatched
 
-Since 2026-12-22 `vendor/kumo` is a plain commit on KUMO's trunk (`stable/hid-keyboard-shell`), `3765d026`, and `build/kumo-patches` is gone. KUMO took the twelve patches in unchanged, one commit each, as Limb r54 (J988). A last commit repaired KUMO's own two x86 smokes. The patch numbers used below mean these KUMO commits:
+Since 2026-12-22 `vendor/kumo` is a plain commit on KUMO's trunk (`stable/hid-keyboard-shell`), and `build/kumo-patches` is gone. **The pin is `1d680e7c` (J992)**; the first unpatched one was `3765d026` (J988). KUMO took the twelve patches in unchanged, one commit each, as Limb r54 (J988). A last commit repaired KUMO's own two x86 smokes. The patch numbers used below mean these KUMO commits:
 
 | Patch | KUMO commit | What it does |
 | --- | --- | --- |
@@ -21,9 +21,28 @@ Since 2026-12-22 `vendor/kumo` is a plain commit on KUMO's trunk (`stable/hid-ke
 | `0011` | `4e86038a` | finished processes give back their page tables and stack |
 | `0012` | `9d3c4b9e` | finished TCP connections are reused |
 
-The unpatched pin passes `make kumo-console`, `make kumo-debug` and `scripts/debug/baton-lab.py`, and its amd64 image builds from a clean clone.
+J989 to J992 brought four things:
 
-**It passes on the NUC too**, in one AMT session on 2026-12-22 (`phase1.py nuc --runs 3 --cycles 2 --load 1800 --phase 2 --console`, image `010d42bb…`, all under the jailed crosvm):
+- `flock` conflicts again between two opens of one file (J989).
+- amd64 KUMO keeps the random seed and the boot options its loader found (J990). It is now seeded on the NUC; before, it refused every request for random numbers.
+- `vendor/kumo/lib/kumo-virtio/PROFILE.md` is the contract for the virtual machine that KUMO needs (J990). crosvm's options here must keep to it. `scripts/profile-smoke.py` in KUMO checks it on QEMU (J991).
+- When a virtio driver dies, KUMO resets the device before it reuses the memory they shared, and starts another driver (J992, rule V10).
+
+**J992 on the NUC, 2026-12-22**, in one AMT session (same command as below, image `b8ac4594…`, same crosvm and host kernel configuration, all under the jailed crosvm):
+
+| Boots | Result |
+| --- | --- |
+| 3 cold boots with every check, driver restart included | 3 of 3. Sora 4.99 to 5.00 s after launch, KVM ready by 0.290 s |
+| 1 power-off and 1 reboot | both proven by the boot after them, with the 64 MiB intact |
+| 30 minutes of I/O | gate PASS, 314 rounds in 1,803 s, 11 lease renewals, guest RAM level at 103.4 MiB, a round 5.74 s median and 6.15 s max |
+
+**The driver restart check** (`launch_restart` in `host/initramfs/startup`, marker `KIMBAP_RESTART_READY`) is new. In one guest with every device, `virtio-kill` kills the socket, network, disk and console drivers in turn, and each device must then work again: `baton check`, 4 MiB echoed, the 64 MiB pattern read back, and an answer on the new console. `virtio-kill` exists only in KUMO images built with `KUMO_REDOXPROBE=1`, which the test image is. `baton-lab.py` also restarts the socket driver.
+
+*crosvm can hide a failed reset.* At this pin a guest that writes 0 to the status register reads 0 back even if crosvm could not stop the device; only crosvm's stderr says `failed to reset`. KUMO then takes the reset as done. The check therefore fails on that line. It has not been seen; it was found by reading `virtio_pci_device.rs`.
+
+The first unpatched pin, J988, passed `make kumo-console`, `make kumo-debug` and `scripts/debug/baton-lab.py`, and its amd64 image builds from a clean clone.
+
+**It passed on the NUC too**, in one AMT session on 2026-12-22 (`phase1.py nuc --runs 3 --cycles 2 --load 1800 --phase 2 --console`, image `010d42bb…`, all under the jailed crosvm):
 
 | Boots | Result |
 | --- | --- |

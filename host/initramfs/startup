@@ -254,6 +254,56 @@ launch_baton() {
     return 1
 }
 
+# Driver restart check, in the same test images: in one guest with every device,
+# each virtio driver is killed in turn (`virtio-kill` is in KUMO's probe images
+# only). KUMO must reset the device and start another driver, and the device must
+# then do its work again: rule V10 of KUMO's machine profile. crosvm shows the
+# guest a finished reset even when it failed, and says so only in its own log.
+launch_restart() {
+    label=$1
+    shift
+    new_data_disk
+    if [ ! -d /dev/pts ]; then
+        /bin/busybox mkdir /dev/pts
+        /bin/busybox mount -t devpts -o mode=0600 devpts /dev/pts
+    fi
+    /bin/busybox cp /lib/kimbap/CROSVM_VARS.fd /run/console-vars.fd
+    if /bin/kimbap-net -e -s /run/kimbap-net.state "restart-$label" \
+        /bin/kimbap-baton -n /run/kimbap-net.state 3 "restart-$label" /bin/kimbap-console \
+        -p /lib/kimbap/console/text \
+        -x resolver "netpolicy dns 10.77.0.1 53 53 off" "dns server granted" \
+        -x fill "media redoxprobe fill $seed" "REDOXPROBE FILL PASS sha256=$digest" \
+        -x socket-killed "virtio-kill socket" "com1:virtio-kill: drv-virtio-vsock runs again" \
+        -x socket-back "baton check" "baton: check PASS" \
+        -x net-used "net netprobe reach host.kimbap 7 256" "netprobe: reach PASS" \
+        -x net-killed "virtio-kill net" "com1:virtio-kill: drv-virtio-net runs again" \
+        -x net-back "net netprobe reach host.kimbap 7 4096" "netprobe: reach PASS" \
+        -x disk-killed "virtio-kill disk" "com1:virtio-kill: drv-virtio-blk runs again" \
+        -x disk-back "media redoxprobe sum" "REDOXPROBE SUM PASS sha256=$digest" \
+        -x console-killed "virtio-kill console" "com1:virtio-kill: drv-virtio-console runs again" \
+        -x console-back "baton caps" "baton: host boot $(/bin/busybox cat /proc/sys/kernel/random/boot_id)" \
+        "restart-$label" /lib/kimbap/console/password 0 "/run/restart-$label.sock" \
+        /bin/crosvm --no-syslog run --cpus 1 --mem 1088 \
+        --bios /lib/kimbap/CROSVM_CODE.fd --pflash path=/run/console-vars.fd \
+        --block path=/lib/kimbap/console/serve.img,ro=true \
+        --block path=/run/kumo-data.img \
+        --net tap-fd=@TAP@,mac=@MAC@ --vsock cid=3 \
+        --socket "/run/restart-$label.sock" \
+        --serial type=stdout,hardware=serial,num=1,stdin=true \
+        --serial type=file,hardware=virtio-console,num=1,path=@PTY@,input=@PTY@ "$@" 2> "/run/restart-$label.err" &&
+        ! /bin/busybox grep -q "failed to reset" "/run/restart-$label.err"; then
+        /bin/kimbap-stamp KIMBAP_RESTART_READY "$label"
+        return 0
+    fi
+    /bin/kimbap-stamp KIMBAP_RESTART_FAILED "$label" "guest check"
+    count=0
+    while IFS= read -r line && [ "$count" -lt 40 ]; do
+        printf 'KIMBAP_CONSOLE_STDERR\t%s\t%s\n' "restart-$label" "$line"
+        count=$((count + 1))
+    done < "/run/restart-$label.err"
+    return 1
+}
+
 start_uplink() {
     [ ! -f /run/kimbap-uplink ] || return 0
     /bin/kimbap-uplink > /run/uplink.out 2>&1 || return 1
@@ -423,6 +473,8 @@ phase1() {
         /bin/busybox rm -f /run/kumo-text.img
         launch_net sandboxed || launch_net unsandboxed --disable-sandbox || :
         launch_baton sandboxed || launch_baton unsandboxed --disable-sandbox || :
+        launch_restart sandboxed || launch_restart unsandboxed --disable-sandbox || :
+        /bin/busybox rm -f /run/kumo-data.img
         case " $cmdline " in
             *" kimbap.upload=http://"*)
                 launch_route sandboxed || launch_route unsandboxed --disable-sandbox || :

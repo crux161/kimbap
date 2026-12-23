@@ -8,8 +8,9 @@
 // guest's uptime is read on both sides of the idle time and compared with
 // CLOCK_BOOTTIME. SOCKET is crosvm's control socket for a clean stop.
 //
-// With -x, the guest runs each LINE instead, and must print OUTPUT. With -e as
-// well, the last LINE must end the guest: nothing stops COMMAND for 10 s.
+// With -x, the guest runs each LINE instead, and must print OUTPUT, on COM1 if
+// OUTPUT starts with "com1:". With -e as well, the last LINE must end the guest:
+// nothing stops COMMAND for 10 s.
 //
 // With -l, the guest then works for SECONDS, in rounds that use its disk, its
 // network, Baton and both consoles. Each round writes 64 MiB and reads them back,
@@ -50,6 +51,7 @@
 #define CLOCK_TOLERANCE 0.01
 #define LOAD_KIB "2048"
 #define PATTERNS 16
+#define RUNS 12
 
 static const char *const crashes[] = {
     "TOWER: KERNEL PANIC", "x86: fatal exception", "MUREX userland ended",
@@ -71,7 +73,7 @@ static bool quiet;       // do not print guest lines
 static bool ends;        // the guest ends by itself
 static bool pty_unread;  // leave the PTY alone, as an absent user would
 
-static struct { const char *step, *line, *output; } runs[8];
+static struct { const char *step, *line, *output; } runs[RUNS];
 static int run_count;
 
 static double load;  // seconds of work, or 0
@@ -181,6 +183,15 @@ static size_t type_on(struct console *c, const char *line)
 static size_t type(const char *line)
 {
     return type_on(terminal, line);
+}
+
+// Type `line` and wait for `output`, or for what follows "com1:" there.
+static bool answers(const char *line, const char *output)
+{
+    size_t log = com1.used, start = type(line);
+    if (strncmp(output, "com1:", 5) == 0)
+        return expect_on(&com1, output + 5, log, 120);
+    return expect(output, start, 120);
 }
 
 // `uptime` answers "uptime 7.655 s"; the echo of the typing has no number.
@@ -375,7 +386,7 @@ static const char *run_checks(const char *password, double hold, const char *tex
     STEP("shell", expect(PROMPT, type(password), 20));
     STEP("password-not-echoed", !strstr(com1.seen, password) && !strstr(pty.seen, password));
     for (int i = 0; i < run_count; i++)
-        STEP(runs[i].step, expect(runs[i].output, type(runs[i].line), 120));
+        STEP(runs[i].step, answers(runs[i].line, runs[i].output));
     if (ends) {
         idle(10);
         STEP("ended", com1.closed);
@@ -534,7 +545,7 @@ int main(int argc, char **argv)
         argc -= 2;
         argv += 2;
     }
-    while (argc > 4 && strcmp(argv[1], "-x") == 0 && run_count < 8) {
+    while (argc > 4 && strcmp(argv[1], "-x") == 0 && run_count < RUNS) {
         runs[run_count].step = argv[2];
         runs[run_count].line = argv[3];
         runs[run_count++].output = argv[4];
